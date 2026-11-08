@@ -85,6 +85,7 @@ pub const JUDGMENT_DIRS: &[&str] = &[
     "effects-declared",
     "evidence",
     "edge-evidence",
+    "judged-symbols",
     "store",
 ];
 
@@ -1003,6 +1004,10 @@ pub(crate) fn settle_after_init(
                 && let Ok(head) = compat_repo(repo, identity).head(LOCAL_REF)
             {
                 let _ = fts.meta_set(&effects_checked_key(identity), &head.to_hex());
+            }
+            // Record what each judged symbol is (t-004).
+            if created && let Err(e) = crate::judged::refresh_from_index(repo, LOCAL_REF) {
+                eprintln!("asd: judged-symbol table not filled (non-fatal): {e}");
             }
         }
         Err(e) => {

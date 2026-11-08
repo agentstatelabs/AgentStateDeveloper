@@ -156,6 +156,17 @@ pub const EDGE_EVIDENCE: RecordKind = RecordKind {
     deletes: true,
 };
 
+/// What each judged symbol is (Plan W t-004).
+pub const JUDGED_SYMBOLS: RecordKind = RecordKind {
+    name: "judged-symbols",
+    dir: "judged-symbols",
+    two_level: false,
+    moves: false,
+    revised_at: at_revised_at,
+    same: crate::effects::same_judgment,
+    deletes: true,
+};
+
 /// Every kind of judgment record a fold merges.
 pub const KINDS: &[RecordKind] = &[
     LEDGER,
@@ -164,6 +175,7 @@ pub const KINDS: &[RecordKind] = &[
     EFFECTS_DECLARED,
     EFFECT_EVIDENCE,
     EDGE_EVIDENCE,
+    JUDGED_SYMBOLS,
 ];
 
 /// One copy of a store's judgment: each kind's subtree, plus `ledger-idx`.

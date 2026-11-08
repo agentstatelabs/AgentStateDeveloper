@@ -24,6 +24,7 @@ pub mod gc;
 pub mod help;
 pub mod index;
 pub mod index_pipeline;
+pub mod judged;
 pub mod judgment_merge;
 pub mod layout;
 pub mod ledger;

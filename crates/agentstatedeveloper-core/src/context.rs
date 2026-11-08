@@ -121,8 +121,18 @@ pub fn assemble_symbol_context(
     // Effects.
     let effects = effect_store.get_effects(&engine.ref_name, &symbol.symbol_id)?;
 
-    // Ledger — all entries, newest first.
-    let ledger = ledger_store.list_entries(&engine.ref_name, &symbol.symbol_id)?;
+    // Ledger — all entries, newest first. Judgment about this symbol filed
+    // under another id (another machine's first index saw it elsewhere) is
+    // found through the judged-symbol table (Plan W t-004).
+    let mut ledger = ledger_store.list_entries(&engine.ref_name, &symbol.symbol_id)?;
+    let aliases =
+        crate::judged::aliases_of(&engine.repo, &engine.ref_name, &engine.judgment_ref, symbol);
+    if !aliases.is_empty() {
+        for alias in &aliases {
+            ledger.extend(ledger_store.list_entries(&engine.ref_name, alias)?);
+        }
+        ledger.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    }
 
     // Group ledger by kind for readability.
     let mut invariants: Vec<Value> = Vec::new();

@@ -316,14 +316,25 @@ pub(crate) fn tag_orphaned_entries(
     };
     let staged = (|| -> Result<OrphanTags> {
         // Every symbol_id currently in the index.
-        let indexed: HashSet<String> = crate::subtree::read_seed(
+        let by_qname = crate::subtree::read_seed(
             repo,
             &index_at,
             &format!("{}/index/by-qname", paths::ASD_ROOT),
-        )?
-        .values()
-        .filter_map(|v| v.get("symbol_id")?.as_str().map(|s| s.to_string()))
-        .collect();
+        )?;
+        let mut indexed: HashSet<String> = by_qname
+            .values()
+            .filter_map(|v| v.get("symbol_id")?.as_str().map(|s| s.to_string()))
+            .collect();
+        // An id another machine filed judgment under, for a symbol this
+        // index holds by the same qname, isn't orphaned (Plan W t-004).
+        if ref_name != index_ref {
+            indexed.extend(
+                crate::judged::read_table(repo, &fork)
+                    .into_values()
+                    .filter(|j| by_qname.contains_key(&j.qname))
+                    .map(|j| j.symbol_id),
+            );
+        }
         let mut ledger = crate::subtree::read_seed(repo, &fork, &paths::ledger_root())?;
 
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");

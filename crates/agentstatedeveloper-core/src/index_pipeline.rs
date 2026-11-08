@@ -1426,6 +1426,21 @@ pub fn run_index(
         }
     }
 
+    // Plan W t-004: the judged-symbol table follows the index. Read from the
+    // symbol cache this run just synced, else from the index itself.
+    let id_map = db_path
+        .filter(|_| caches_synced)
+        .and_then(|db| SearchFtsDb::open(db).ok())
+        .map(|fts| fts.build_id_map_cached(ref_name))
+        .filter(|m| !m.is_empty());
+    let judged = match id_map {
+        Some(map) => crate::judged::refresh(repo, &map),
+        None => crate::judged::refresh_from_index(repo, ref_name),
+    };
+    if let Err(e) = judged {
+        eprintln!("asd: judged-symbol table not refreshed (non-fatal): {e}");
+    }
+
     let top_collisions = collision_log.into_iter().take(10).collect();
     Ok(IndexSummary {
         files: files.len(),

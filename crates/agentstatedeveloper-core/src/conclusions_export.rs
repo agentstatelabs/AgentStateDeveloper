@@ -113,6 +113,9 @@ pub fn gather(engine: &Engine) -> std::io::Result<Gathered> {
     // symbol_id → Symbol map (one SQLite-backed build, no per-symbol
     // git reads).
     let id_map = index.build_id_map(engine);
+    // An id the index doesn't hold may be another machine's id for a symbol
+    // it does: resolve it by the qname the judged-symbol table records.
+    let resolver = crate::judged::Resolver::new(&engine.repo, &engine.judgment_ref, &id_map);
     let ledger_prefix = format!("{}/ledger", ASD_ROOT);
     let ledger_tree = engine
         .repo
@@ -129,7 +132,7 @@ pub fn gather(engine: &Engine) -> std::io::Result<Gathered> {
     symbol_ids.sort();
 
     for symbol_id in symbol_ids {
-        let sym = match id_map.get(&symbol_id) {
+        let sym = match resolver.resolve(&symbol_id) {
             Some(s) => s,
             // Orphaned ledger entry: symbol no longer in the index.
             // Matches the prior behavior, which skipped any qname that

@@ -33,6 +33,9 @@ Versions use semantic versioning.
   - The effects record on `main` stays whole (inference, the static check, and whatever this machine wrote), and reads lay the judgment over it, so `asd read`, `code_read` and the effect checks see what they did. A declaration made elsewhere shows on a machine that only has its own inference, and the next index run checks inference against it.
   - On the split, an unstamped effect list (inferred before 1.4.1 stamped inference) counts as inferred when its last static check found nothing to report, and as declared otherwise, which is how a re-index reads it. On AgentStateGraph's own store all 1,189 unstamped lists were inference.
   - `asd sync` exports each symbol's effects as reads see them.
+- **Judgment resolves without the index** (Plan W t-004). The `judgment` ref records what each symbol it holds judgment about is (`judged-symbols/<symbol>`: qname, file, kind, language), refreshed after every index run and on the split.
+  - A reader with no index (a hub, CTXone) can show judgment by qname.
+  - Judgment filed under an id this machine's index doesn't hold, for a symbol it holds under the same qname (another machine's first index saw it in another file), shows in `asd read` and `context_for`, is exported by `conclusions export` under the local qname, and is no longer tagged orphaned.
 - **The repo registry records each repo's `store_id` and `remote`, and keeps fields it doesn't know** when it rewrites `repos.toml`, as `docs/repo-registry.md` always said it did. `asd repo list --json` and `asd repo show --json` include both.
 - **`asd index` no longer registers a git worktree as a repo of its own.** A worktree is its main checkout's repo, with the same store id.
 
