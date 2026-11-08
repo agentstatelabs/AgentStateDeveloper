@@ -530,6 +530,10 @@ fn log_skipped(skipped: &[PathBuf], log: &mut Option<IndexLog>, show_on_stderr: 
 /// swallowed — this must never fail an index. Skipped entirely for ephemeral
 /// paths and when `ASD_NO_AUTO_REGISTER` is set; self-heal alone can be disabled
 /// with `ASD_NO_AUTO_PRUNE`.
+///
+/// Each entry records its store id and remote (Plan W t-001). A linked git
+/// worktree is not registered: it is the same repo as its main checkout, and
+/// shares its store id.
 fn auto_maintain_registry(db_path: &Path) {
     use agentstatedeveloper_core::registry::Registry;
 
@@ -553,6 +557,11 @@ fn auto_maintain_registry(db_path: &Path) {
     if std::env::var_os("ASD_NO_AUTO_REGISTER").is_some() || is_ephemeral_path(&abs) {
         return;
     }
+    let project_dir = abs.parent().unwrap_or(&abs);
+    let worktree = agentstatedeveloper_core::store_id::is_linked_worktree(project_dir);
+    let identity = agentstatedeveloper_core::store_id::StoreIdentity::for_project_dir(project_dir)
+        .ok()
+        .filter(|id| id.source != agentstatedeveloper_core::store_id::StoreIdSource::Directory);
 
     let default_name = abs
         .parent()
@@ -590,23 +599,45 @@ fn auto_maintain_registry(db_path: &Path) {
     let mut changed = !pruned.is_empty();
     let mut registered_new = false;
 
+    // The name this store is registered under, if it is.
+    let mut registered_as = None;
     match reg.get(&name).map(|e| e.path.clone()) {
         // Same repo already registered at this exact path — nothing to add.
-        Some(existing) if existing == abs => {}
+        Some(existing) if existing == abs => registered_as = Some(name.clone()),
+        // A worktree never takes over its main checkout's entry.
+        Some(_) if worktree => {}
         // Registered under this name but the path drifted — update it.
         Some(_) => {
             if reg.register(&name, &abs).is_ok() {
                 changed = true;
+                registered_as = Some(name.clone());
             }
         }
         // Registered under a *different* name — the user named it on purpose;
         // leave it.
-        None if reg.list().iter().any(|e| e.path == abs) => {}
+        None if reg.list().iter().any(|e| e.path == abs) => {
+            registered_as = reg
+                .list()
+                .iter()
+                .find(|e| e.path == abs)
+                .map(|e| e.name.clone());
+        }
+        // A worktree is its main checkout's repo, not a new one.
+        None if worktree => {}
         None => {
             if reg.register(&name, &abs).is_ok() {
                 changed = true;
                 registered_new = true;
+                registered_as = Some(name.clone());
             }
+        }
+    }
+    if let (Some(entry), Some(identity)) = (registered_as, identity.as_ref()) {
+        if reg
+            .set_identity(&entry, Some(&identity.store_id), identity.remote.as_deref())
+            .unwrap_or(false)
+        {
+            changed = true;
         }
     }
 

@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentstategraph::Repository;
-use agentstategraph_core::Namespace;
 use agentstategraph_storage::{DEFAULT_GC_GRACE, SqliteStorage};
 
 use crate::audit::{AuditEvent, AuditSink, NullSink, emit_audit, event_types};
 use crate::error::{AsdError, Result};
 use crate::index::{AsgIndexStore, IndexStore};
+use crate::layout::{LOCAL_REF, LayoutReport};
 use crate::ledger::{AsgLedgerStore, LedgerStore, RatifyOps};
 use crate::policy::{
     Decision, PermissivePolicyGate, PolicyGate, PolicyStoreGate, Situation, actions,
@@ -17,6 +17,7 @@ use crate::policy::{
 use crate::schema::{LedgerEntry, Symbol};
 use crate::search_fts::SearchFtsDb;
 use crate::sidecar::hydrate_from_dir_with_cache;
+use crate::store_id::StoreIdentity;
 use serde_json::json;
 
 /// The top-level ASD engine. Owns an ASG repository, a policy gate, an
@@ -46,75 +47,12 @@ pub struct Engine {
     /// `open_sqlite` and shared (by borrow) across all stores for the
     /// lifetime of the command — eliminates per-call `Connection::open`.
     pub fts: Option<SearchFtsDb>,
+    /// Who the store is (Plan W t-001): its id, and the namespace derived
+    /// from it. `None` for in-memory engines.
+    pub identity: Option<StoreIdentity>,
 }
 
 impl Engine {
-    /// Derive the ASG namespace from the project directory that owns the
-    /// database. Relative database paths are resolved from the caller's
-    /// working directory so the default `./.asd-state.db` maps to the current
-    /// project directory name.
-    fn namespace_for_db(db_path: &Path) -> Result<Namespace> {
-        let absolute_db_path = if db_path.is_absolute() {
-            db_path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| AsdError::Other(format!("resolve current directory: {e}")))?
-                .join(db_path)
-        };
-        let project_dir = absolute_db_path.parent().ok_or_else(|| {
-            AsdError::Other(format!(
-                "ASD database path has no project directory: {}",
-                db_path.display()
-            ))
-        })?;
-        let project_name = project_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                AsdError::Other(format!(
-                    "ASD project directory is not a valid UTF-8 name: {}",
-                    project_dir.display()
-                ))
-            })?;
-        Namespace::new(Self::sanitize_namespace(project_name)).map_err(|e| {
-            AsdError::Other(format!(
-                "ASD project directory cannot be used as an ASG namespace ({project_name:?}): {e}"
-            ))
-        })
-    }
-
-    /// Map an arbitrary project-directory name onto a valid ASG namespace.
-    ///
-    /// ASG namespaces accept only `[A-Za-z0-9_-]` (max 64 chars); the engine
-    /// began rejecting anything else in v0.9.10. Directory names in the wild
-    /// contain dots, spaces, and other characters (a tempdir like `.tmpAbc`,
-    /// or `my project`), so replace every out-of-charset character with `_`,
-    /// cap the length, and fall back to a placeholder if nothing survives.
-    /// Names already in the valid charset pass through unchanged, so existing
-    /// projects keep their namespace and no data moves.
-    fn sanitize_namespace(name: &str) -> String {
-        const MAX: usize = 64; // agentstategraph_core::MAX_NAMESPACE_LEN
-        let mut out: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        // Sanitized chars are all single-byte ASCII, so truncating by bytes is
-        // safe on char boundaries.
-        if out.len() > MAX {
-            out.truncate(MAX);
-        }
-        if out.is_empty() {
-            out.push_str("project");
-        }
-        out
-    }
-
     /// Open (or create) an ASD engine backed by a SQLite file.
     ///
     /// If the repository has no symbols and a `.asd/v1/` sidecar exists next
@@ -133,21 +71,35 @@ impl Engine {
         let storage = SqliteStorage::open(db_path)
             .map_err(|e| AsdError::Other(e.to_string()))?
             .with_gc_grace(gc_grace);
-        let namespace = Self::namespace_for_db(db_path)?;
-        let repo = Repository::new(Box::new(storage)).with_namespace(namespace);
+        let identity = StoreIdentity::for_db(db_path)?;
+        let repo = Repository::new(Box::new(storage)).with_namespace(identity.namespace.clone());
+        let mut layout = LayoutReport::default();
+        crate::layout::rehome_before_init(&repo, &identity, &mut layout)?;
         repo.init()?;
 
         // Open FTS connection once — reused by all stores for this engine's lifetime.
         let fts = SearchFtsDb::open(db_path).ok();
 
+        // Fold judgment from the store's other namespaces. A namespace that
+        // can't be folded must not stop the store opening: it is left as it
+        // was and tried again next time.
+        if let Err(e) = crate::layout::fold_after_init(&repo, &identity, fts.as_ref(), &mut layout)
+        {
+            eprintln!("asd: could not fold judgment from other namespaces (non-fatal): {e}");
+        }
+        for notice in layout.notices(&identity) {
+            eprintln!("{notice}");
+        }
+
         let engine = Self {
             repo,
             policy: Arc::new(PermissivePolicyGate),
             audit: Arc::new(NullSink),
-            ref_name: "main".to_string(),
+            ref_name: LOCAL_REF.to_string(),
             ratify: None,
             db_path: Some(db_path.to_path_buf()),
             fts,
+            identity: Some(identity),
         };
 
         // Auto-hydrate from sidecar when the DB is empty (fresh clone or
@@ -231,10 +183,11 @@ impl Engine {
             repo,
             policy: Arc::new(PermissivePolicyGate),
             audit: Arc::new(NullSink),
-            ref_name: "main".to_string(),
+            ref_name: LOCAL_REF.to_string(),
             ratify: None,
             db_path: None,
             fts: None,
+            identity: None,
         })
     }
 
@@ -432,46 +385,4 @@ pub struct CacheWarmSummary {
     /// `true` when the engine has no SQLite connection (in-memory engines) —
     /// there are no caches to warm.
     pub skipped: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Engine;
-
-    #[test]
-    fn sqlite_namespace_uses_project_directory_name() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let project = temp.path().join("AcmeFlow-ios");
-        std::fs::create_dir(&project).expect("project directory");
-        let namespace =
-            Engine::namespace_for_db(&project.join(".asd-state.db")).expect("valid namespace");
-
-        assert_eq!(namespace.as_str(), "AcmeFlow-ios");
-    }
-
-    #[test]
-    fn sanitize_namespace_maps_invalid_dir_names() {
-        // Valid names pass through unchanged (existing projects keep their ns).
-        assert_eq!(Engine::sanitize_namespace("AcmeFlow-ios"), "AcmeFlow-ios");
-        assert_eq!(Engine::sanitize_namespace("my_repo-2"), "my_repo-2");
-        // Dots, spaces, and other chars → '_' (e.g. tempdirs like `.tmpAbc`).
-        assert_eq!(Engine::sanitize_namespace(".tmpAbc"), "_tmpAbc");
-        assert_eq!(Engine::sanitize_namespace("my project.v2"), "my_project_v2");
-        // Length is capped at the engine's 64-char max.
-        assert_eq!(Engine::sanitize_namespace(&"a".repeat(100)).len(), 64);
-        // Non-ASCII chars each become '_' (still a valid, non-empty namespace).
-        assert_eq!(Engine::sanitize_namespace("。。"), "__");
-        // Only a genuinely empty name falls back to the placeholder.
-        assert_eq!(Engine::sanitize_namespace(""), "project");
-    }
-
-    #[test]
-    fn namespace_for_dotted_dir_no_longer_errors() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let project = temp.path().join(".hidden.proj");
-        std::fs::create_dir(&project).expect("project directory");
-        let namespace =
-            Engine::namespace_for_db(&project.join(".asd-state.db")).expect("valid namespace");
-        assert_eq!(namespace.as_str(), "_hidden_proj");
-    }
 }

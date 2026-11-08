@@ -290,7 +290,7 @@ pub fn resolve_repo_id(override_id: Option<&str>, cwd: &std::path::Path) -> Stri
         .unwrap_or_else(|| "unknown-repo".to_string())
 }
 
-fn git_origin_url(cwd: &std::path::Path) -> Option<String> {
+pub(crate) fn git_origin_url(cwd: &std::path::Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)

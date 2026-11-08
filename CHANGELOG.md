@@ -21,8 +21,15 @@ Versions use semantic versioning.
 - **Built on AgentStateGraph 1.5.4** (was 1.2.8), from crates.io. ASD's code needed no changes for it beyond `asd gc` below. The first time a store is opened it gets AgentStateGraph's schema stamp, a table recording the schema version; nothing else in it changes, and earlier `asd` releases still read and write it. Checked on copies of two real stores (173 MB and 3.0 GB): asd 1.4.7 and this build reported the same symbols, ledger entries, conclusions, thinking entries, top search result and repair findings, before and after, and each read the other's writes.
 - **`asd gc --sweep` spares objects written in the last 10 minutes.** That's AgentStateGraph's GC grace period (since 1.3.0): a write another ASD process has in flight, its objects stored but not yet committed, keeps them. So a sweep straight after writes deletes less than the preview counts. The preview and sweep lines now say so, and the JSON reports `gc_grace_secs`.
 
+- **A store's namespace comes from its id, not its directory's name** (Plan W t-001). The id is `ASD_REPO_ID`, else the normalized `origin` URL, so every clone and worktree of a repository shares it, whatever its directory is called. The namespace is the id's last segment plus 8 hex digits of its hash (`gitlab.example.com/team/app` → `app-1f2e3d4c`). A checkout with neither keeps its directory's namespace.
+  - **Existing stores move on first open.** The new namespace's `main` points at the old one's head, so the whole history moves and nothing is copied. The old namespace stays for older `asd` binaries.
+  - **Judgment from the store's other namespaces is folded in**: ledger entries, feedback verdicts and rebinds. That includes the `default` namespace left by releases before namespaces were per project, where some entries exist nowhere else. The newer revision of each record stands, as in `conclusions import`, and nothing is deleted. A namespace is folded again only when its `main` has moved, so what an older binary still writes there arrives on the next open.
+- **The repo registry records each repo's `store_id` and `remote`, and keeps fields it doesn't know** when it rewrites `repos.toml`, as `docs/repo-registry.md` always said it did. `asd repo list --json` and `asd repo show --json` include both.
+- **`asd index` no longer registers a git worktree as a repo of its own.** A worktree is its main checkout's repo, with the same store id.
+
 ### Added
 - **`asd gc --grace-secs <N>`** sets that grace period (default 600). `0` spares nothing: use it only when nothing else writes to the store. The library gains `Engine::open_sqlite_with_gc_grace`.
+- **`Engine::identity`** and the `store_id` module: a store's id, where it came from, and its namespace.
 
 ## [v1.4.9] — 2026-10-22
 

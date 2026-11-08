@@ -141,6 +141,16 @@ fn run_add(args: AddArgs) -> Result<()> {
     let mut reg = Registry::load().context("loading registry")?;
     reg.register(&name, &path)
         .with_context(|| format!("registering {name}"))?;
+    // Plan W t-001: record the store's id, when it has one of its own.
+    if let Some(identity) = path
+        .parent()
+        .and_then(|dir| {
+            agentstatedeveloper_core::store_id::StoreIdentity::for_project_dir(dir).ok()
+        })
+        .filter(|id| id.source != agentstatedeveloper_core::store_id::StoreIdSource::Directory)
+    {
+        reg.set_identity(&name, Some(&identity.store_id), identity.remote.as_deref())?;
+    }
     if args.activate {
         reg.set_active(&name)?;
     }
@@ -169,6 +179,8 @@ fn run_list(args: ListArgs) -> Result<()> {
                     "name": e.name,
                     "path": e.path.display().to_string(),
                     "active": Some(&e.name) == active.as_ref(),
+                    "store_id": e.store_id,
+                    "remote": e.remote,
                 }))
                 .collect::<Vec<_>>(),
         });
@@ -288,7 +300,12 @@ fn run_show(args: ShowArgs) -> Result<()> {
             if args.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "name": e.name, "path": e.path.display().to_string() })
+                    serde_json::json!({
+                        "name": e.name,
+                        "path": e.path.display().to_string(),
+                        "store_id": e.store_id,
+                        "remote": e.remote,
+                    })
                 );
             } else {
                 println!("{} -> {}", e.name, e.path.display());
