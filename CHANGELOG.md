@@ -36,6 +36,10 @@ Versions use semantic versioning.
 - **Judgment resolves without the index** (Plan W t-004). The `judgment` ref records what each symbol it holds judgment about is (`judged-symbols/<symbol>`: qname, file, kind, language), refreshed after every index run and on the split.
   - A reader with no index (a hub, CTXone) can show judgment by qname.
   - Judgment filed under an id this machine's index doesn't hold, for a symbol it holds under the same qname (another machine's first index saw it in another file), shows in `asd read` and `context_for`, is exported by `conclusions export` under the local qname, and is no longer tagged orphaned.
+- **The judgment caches follow the store** (Plan W t-005). The SQLite caches of the ledger, feedback and effects are read before the tree, and only ever gained rows: ASD's own store had 710 cached ledger rows for 441 entries when Plan W was scoped.
+  - Their rows are keyed `<namespace>:<ref>`, so they never mix with the rows older binaries keep under the bare ref name, or with another store's. Feedback moves to a keyed table, `asd_feedback_cache`; `asd_feedback` stays for older binaries, and the copy kept in step for them keeps its rows current.
+  - The judgment head the caches mirror is recorded. Opening a store brings the rows of every symbol whose judgment changed since then up to date, deletions and moves included, so a write the cache never saw (an older binary's, folded in; a pull) shows at once.
+  - `asd index` replaces every judgment cache row from the trees instead of adding to them, and rebuilds `ledger-idx` from the ledger when the two disagree.
 - **The repo registry records each repo's `store_id` and `remote`, and keeps fields it doesn't know** when it rewrites `repos.toml`, as `docs/repo-registry.md` always said it did. `asd repo list --json` and `asd repo show --json` include both.
 - **`asd index` no longer registers a git worktree as a repo of its own.** A worktree is its main checkout's repo, with the same store id.
 

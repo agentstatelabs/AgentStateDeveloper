@@ -723,7 +723,7 @@ pub fn hydrate_from_dir_with_cache(
     )?;
     if let Some(fts) = fts {
         for entry in &ledger.changed {
-            fts.upsert_ledger_entry(entry, judgment)
+            fts.upsert_ledger_entry(entry, &crate::caches::key(repo, judgment))
                 .map_err(|e| AsdError::Other(format!("ledger cache: {e}")))?;
         }
     }

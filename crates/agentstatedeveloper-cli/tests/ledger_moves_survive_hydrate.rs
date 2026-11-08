@@ -120,7 +120,7 @@ fn cached_symbol(db: &Path, entry_id: &str) -> Option<String> {
     rusqlite::Connection::open(db)
         .unwrap()
         .query_row(
-            "SELECT symbol_id FROM asd_ledger_cache WHERE entry_id = ?1",
+            "SELECT symbol_id FROM asd_ledger_cache WHERE entry_id = ?1 AND ref_name LIKE '%:judgment'",
             [entry_id],
             |r| r.get(0),
         )

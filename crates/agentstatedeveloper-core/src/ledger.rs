@@ -172,6 +172,7 @@ impl<'a> AsgLedgerStore<'a> {
 impl<'a> LedgerStore for AsgLedgerStore<'a> {
     fn append_entry(&self, ref_name: &str, entry: &LedgerEntry, agent_id: &str) -> Result<()> {
         let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
+        let cache_key = crate::caches::key(self.repo, ref_name);
         let path = paths::ledger_entry_path(&entry.symbol_id, &entry.entry_id);
         let value = serde_json::to_value(entry)?;
         let mut opts = CommitOptions::new(
@@ -204,7 +205,7 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
 
         // Best-effort SQLite write-through; failures are non-fatal.
         if let Some(fts) = self.fts {
-            let _ = fts.upsert_ledger_entry(entry, ref_name);
+            let _ = fts.upsert_ledger_entry(entry, &cache_key);
         }
         Ok(())
     }
@@ -215,10 +216,11 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
         symbol_id: &str,
     ) -> Result<Vec<LedgerEntry>> {
         let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
+        let cache_key = crate::caches::key(self.repo, ref_name);
         // Fast path: SQLite cache — zero git tree walks when populated.
         if let Some(fts) = self.fts {
-            if fts.ledger_entry_count_for(symbol_id, ref_name) > 0 {
-                if let Ok(entries) = fts.list_ledger_entries_for(symbol_id, ref_name) {
+            if fts.ledger_entry_count_for(symbol_id, &cache_key) > 0 {
+                if let Ok(entries) = fts.list_ledger_entries_for(symbol_id, &cache_key) {
                     return Ok(entries);
                 }
             }
@@ -249,7 +251,7 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
         if !entries.is_empty() {
             if let Some(fts) = self.fts {
                 for entry in &entries {
-                    let _ = fts.upsert_ledger_entry(entry, ref_name);
+                    let _ = fts.upsert_ledger_entry(entry, &cache_key);
                 }
             }
         }

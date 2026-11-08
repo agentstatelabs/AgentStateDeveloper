@@ -1323,19 +1323,20 @@ pub fn run_index(
                     .chain(&pass1.orphaned_effects)
                     .cloned()
                     .collect();
-                if let Err(e) = fts.delete_effects_for(&gone, ref_name) {
+                if let Err(e) = fts.delete_effects_for(&gone, &crate::caches::key(repo, ref_name)) {
                     cache_sync_warnings.push(format!("effects cache prune failed: {e}"));
                 }
                 // The ledger cache follows the ledger, on the judgment ref.
                 let judgment = crate::layout::judgment_ref(repo, ref_name);
+                let judgment_key = crate::caches::key(repo, judgment);
                 for entry in &pass1.rebound_entries {
-                    if let Err(e) = fts.upsert_ledger_entry(entry, judgment) {
+                    if let Err(e) = fts.upsert_ledger_entry(entry, &judgment_key) {
                         cache_sync_warnings.push(format!("ledger cache rebind failed: {e}"));
                         break;
                     }
                 }
                 for entry in orphan_tags.tagged.iter().chain(&orphan_tags.untagged) {
-                    if let Err(e) = fts.upsert_ledger_entry(entry, judgment) {
+                    if let Err(e) = fts.upsert_ledger_entry(entry, &judgment_key) {
                         cache_sync_warnings.push(format!("ledger cache orphan tag failed: {e}"));
                         break;
                     }

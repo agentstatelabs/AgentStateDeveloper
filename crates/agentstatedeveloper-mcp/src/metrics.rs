@@ -771,10 +771,23 @@ pub async fn index_health(State(state): State<AppState>) -> Result<Json<Value>, 
     let fts = SearchFtsDb::open(&state.db_path).ok();
     let fts_symbols = fts.as_ref().map(|f| f.symbol_count()).unwrap_or(0);
     let fts_rows = fts.as_ref().map(|f| f.fts_symbol_row_count()).unwrap_or(0);
-    let feedback_entries = fts.as_ref().map(|f| f.feedback_count()).unwrap_or(0);
+    let feedback_entries = fts
+        .as_ref()
+        .map(|f| {
+            f.feedback_cache_count(&agentstatedeveloper_core::caches::key(
+                &engine.repo,
+                &engine.judgment_ref,
+            ))
+        })
+        .unwrap_or(0);
     let annotated = fts
         .as_ref()
-        .map(|f| f.annotated_symbol_count(&engine.judgment_ref))
+        .map(|f| {
+            f.annotated_symbol_count(&agentstatedeveloper_core::caches::key(
+                &engine.repo,
+                &engine.judgment_ref,
+            ))
+        })
         .unwrap_or(0);
     let indexed_at = fts.as_ref().and_then(|f| f.last_indexed_at());
 

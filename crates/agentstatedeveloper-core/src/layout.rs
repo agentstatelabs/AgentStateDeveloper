@@ -488,42 +488,6 @@ pub(crate) fn stage_judgment(
     Ok(())
 }
 
-/// Bring the ledger and feedback caches up to date with a folded tree. The
-/// caches only add and replace rows, so this upserts everything the tree
-/// holds.
-pub(crate) fn refresh_caches(
-    fts: Option<&SearchFtsDb>,
-    trees: &JudgmentTrees,
-    touched: &Touched,
-    ref_name: &str,
-) {
-    let Some(fts) = fts else {
-        return;
-    };
-    let empty = Map::new();
-    let two_level = |map: &Map<String, Value>| -> Vec<Value> {
-        map.values()
-            .filter_map(Value::as_object)
-            .flat_map(|per| per.values().cloned())
-            .collect()
-    };
-    if touched.has(&LEDGER) {
-        for v in two_level(trees.get(&LEDGER).unwrap_or(&empty)) {
-            if let Ok(entry) = serde_json::from_value::<crate::schema::LedgerEntry>(v) {
-                let _ = fts.upsert_ledger_entry(&entry, ref_name);
-            }
-        }
-    }
-    if touched.has(&FEEDBACK) {
-        let entries: Vec<crate::schema::FeedbackEntry> =
-            two_level(trees.get(&FEEDBACK).unwrap_or(&empty))
-                .into_iter()
-                .filter_map(|v| serde_json::from_value(v).ok())
-                .collect();
-        let _ = fts.sync_feedback_entries(&entries);
-    }
-}
-
 /// Fold `sources` (read for `kinds`) into the judgment ref, three-way
 /// against `base` when given, in one commit. Returns what each changed.
 pub(crate) fn fold_into_judgment(
@@ -532,11 +496,10 @@ pub(crate) fn fold_into_judgment(
     base: Option<&JudgmentTrees>,
     kinds: &[RecordKind],
     message: &str,
-    fts: Option<&SearchFtsDb>,
 ) -> Result<Vec<FoldCounts>> {
     let target_ref = judgment_ref(repo, LOCAL_REF);
     let (spec, fork) = speculate_at_head(repo, target_ref, "asd-fold")?;
-    let staged = (|| -> Result<(Vec<FoldCounts>, JudgmentTrees, Touched)> {
+    let staged = (|| -> Result<(Vec<FoldCounts>, Touched)> {
         let mut target = read_judgment(repo, &fork, Layout::Split, kinds)?;
         let mut touched = Touched::default();
         let mut counts = Vec::new();
@@ -546,9 +509,9 @@ pub(crate) fn fold_into_judgment(
             counts.push(c);
         }
         stage_judgment(repo, spec, &target, &touched)?;
-        Ok((counts, target, touched))
+        Ok((counts, touched))
     })();
-    let (counts, target, touched) = match staged {
+    let (counts, touched) = match staged {
         Ok(staged) => staged,
         Err(e) => {
             let _ = repo.discard_speculation(spec);
@@ -564,7 +527,8 @@ pub(crate) fn fold_into_judgment(
         CommitOptions::new("asd", IntentCategory::Migrate, message),
     )
     .map_err(|e| AsdError::Other(format!("commit the fold: {e}")))?;
-    refresh_caches(fts, &target, &touched, target_ref);
+    // The judgment caches catch up with the commit when the store is next
+    // opened, or now when this is an open (`crate::caches::catch_up`).
     Ok(counts)
 }
 
@@ -574,7 +538,6 @@ pub(crate) fn fold_into_judgment(
 pub(crate) fn fold_other_namespaces(
     repo: &Repository,
     identity: &StoreIdentity,
-    fts: Option<&SearchFtsDb>,
 ) -> Result<Vec<(String, FoldCounts)>> {
     let marker_path = folded_namespaces_path();
     let mut marker = match repo.get_json(LOCAL_REF, &marker_path) {
@@ -615,7 +578,6 @@ pub(crate) fn fold_other_namespaces(
         None,
         KINDS,
         &format!("fold judgment from namespace(s) {}", names.join(", ")),
-        fts,
     )?;
     for (ns, _, head) in &todo {
         marker.insert(ns.clone(), Value::String(head.clone()));
@@ -783,7 +745,6 @@ pub(crate) fn sync_compat(
                 "fold in what older asd binaries wrote to namespace {}",
                 identity.directory_namespace.as_str()
             ),
-            fts,
         )? {
             folded.add(&c);
         }
@@ -809,7 +770,6 @@ pub(crate) fn sync_compat(
                 "fold in effects older asd binaries declared in namespace {}",
                 identity.directory_namespace.as_str()
             ),
-            fts,
         )? {
             folded.add(&c);
         }
@@ -932,8 +892,11 @@ pub(crate) fn fold_effect_records(
         None,
         &[EFFECTS_DECLARED, EFFECT_EVIDENCE],
         "fold in effects judgment from the sidecar",
-        fts,
     )?;
+    // The effects cache holds what reads see: bring it up to date now.
+    if let Some(fts) = fts {
+        crate::caches::catch_up(repo, fts, LOCAL_REF)?;
+    }
     Ok(())
 }
 
@@ -951,9 +914,10 @@ fn child_ids(
 }
 
 /// Older binaries read a symbol's ledger from the ledger cache first, keyed
-/// by the ref name `main`, which only ever gains rows. Give them the entries
-/// the mirror just changed: those under each symbol whose subtree differs
-/// between the compatibility ref before the mirror and `judgment`.
+/// by the ref name `main`, and feedback from `asd_feedback`; both only ever
+/// gain rows. Give them the entries the mirror just changed: those under
+/// each symbol whose subtree differs between the compatibility ref before
+/// the mirror and `judgment`.
 fn refresh_compat_ledger_cache(
     repo: &Repository,
     compat: &Repository,
@@ -979,6 +943,22 @@ fn refresh_compat_ledger_cache(
             }
             if let Ok(entry) = serde_json::from_value::<crate::schema::LedgerEntry>(v) {
                 let _ = fts.upsert_ledger_entry(&entry, LOCAL_REF);
+            }
+        }
+    }
+    let feedback = format!("{}/feedback", paths::ASD_ROOT);
+    let before = child_ids(compat, compat_before, &feedback);
+    for (sid, id) in child_ids(repo, judgment_at, &feedback) {
+        if before.get(&sid) == Some(&id) {
+            continue;
+        }
+        if let Ok(Value::Object(entries)) =
+            repo.get_tree(judgment_at, &paths::feedback_symbol_path(&sid))
+        {
+            for v in entries.into_values() {
+                if let Ok(entry) = serde_json::from_value::<crate::schema::FeedbackEntry>(v) {
+                    let _ = fts.upsert_feedback(&entry);
+                }
             }
         }
     }
@@ -1017,7 +997,7 @@ pub(crate) fn settle_after_init(
             return;
         }
     }
-    match fold_other_namespaces(repo, identity, fts) {
+    match fold_other_namespaces(repo, identity) {
         Ok(folded) => report.folded = folded,
         Err(e) => eprintln!("asd: could not fold judgment from other namespaces (non-fatal): {e}"),
     }

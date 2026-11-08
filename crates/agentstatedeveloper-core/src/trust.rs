@@ -187,7 +187,7 @@ pub fn compute_trust_score(db_path: &Path) -> TrustScore {
         // per status/probe/etc. invocation, so the extra open is
         // negligible.
         let ref_name = Engine::open_sqlite(db_path)
-            .map(|e| e.judgment_ref.clone())
+            .map(|e| crate::caches::key(&e.repo, &e.judgment_ref))
             .unwrap_or_else(|_| "refs/heads/main".to_string());
         fts.annotated_symbol_count(&ref_name)
     });

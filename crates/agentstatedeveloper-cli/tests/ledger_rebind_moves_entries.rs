@@ -95,7 +95,7 @@ fn cached(db: &Path, entry_id: &str) -> (String, Vec<String>) {
     let c = rusqlite::Connection::open(db).unwrap();
     let (symbol_id, body): (String, String) = c
         .query_row(
-            "SELECT symbol_id, body FROM asd_ledger_cache WHERE entry_id = ?1",
+            "SELECT symbol_id, body FROM asd_ledger_cache WHERE entry_id = ?1 AND ref_name LIKE '%:judgment'",
             [entry_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -487,7 +487,10 @@ fn an_index_run_clears_orphan_tags_when_the_symbol_is_back() {
     let tagged = stored_under(&engine, &c).remove(0);
     agentstatedeveloper_core::SearchFtsDb::open(&db)
         .unwrap()
-        .upsert_ledger_entry(&tagged, &engine.judgment_ref)
+        .upsert_ledger_entry(
+            &tagged,
+            &agentstatedeveloper_core::caches::key(&engine.repo, &engine.judgment_ref),
+        )
         .unwrap();
     assert!(
         cached(&db, &entry.entry_id).1.iter().any(is_orphan_tag),

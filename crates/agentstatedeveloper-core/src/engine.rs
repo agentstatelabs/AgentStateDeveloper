@@ -95,6 +95,13 @@ impl Engine {
             eprintln!("{notice}");
         }
         let judgment_ref = crate::layout::judgment_ref(&repo, LOCAL_REF).to_string();
+        // Plan W t-005: the judgment caches catch up with whatever changed
+        // the judgment ref since they last did.
+        if let Some(fts) = fts.as_ref()
+            && let Err(e) = crate::caches::catch_up(&repo, fts, LOCAL_REF)
+        {
+            eprintln!("asd: judgment caches not brought up to date (non-fatal): {e}");
+        }
 
         let engine = Self {
             repo,

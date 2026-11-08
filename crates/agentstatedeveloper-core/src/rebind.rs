@@ -172,7 +172,7 @@ pub fn rebind_ledger(
     // showing the entry there.
     if let Some(fts) = fts {
         for entry in &moved {
-            fts.upsert_ledger_entry(entry, ref_name)
+            fts.upsert_ledger_entry(entry, &crate::caches::key(repo, ref_name))
                 .map_err(|e| AsdError::Other(format!("ledger cache: {e}")))?;
         }
     }

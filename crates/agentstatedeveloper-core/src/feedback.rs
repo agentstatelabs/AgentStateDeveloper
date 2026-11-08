@@ -238,7 +238,7 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         self.repo.set_json(ref_name, &path, &value, opts)?;
         // Best-effort SQLite write-through; failures are non-fatal.
         if let Some(fts) = self.fts {
-            let _ = fts.upsert_feedback(entry);
+            let _ = fts.upsert_feedback_cache(entry, &crate::caches::key(self.repo, ref_name));
         }
         Ok(())
     }
@@ -271,13 +271,14 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         // it, which is the exact divergence this plan exists to prevent. Say
         // so loudly and name the recovery, rather than returning Ok.
         if let Some(fts) = self.fts {
-            fts.delete_feedback(entry_id).map_err(|e| {
-                AsdError::Other(format!(
-                    "purge: removed {entry_id} from the store but FAILED to clear the \
+            fts.delete_feedback_cache(entry_id, &crate::caches::key(self.repo, ref_name))
+                .map_err(|e| {
+                    AsdError::Other(format!(
+                        "purge: removed {entry_id} from the store but FAILED to clear the \
                      SQLite cache ({e}); `asd feedback list` will still show it. \
                      Run `asd index` to resync the cache."
-                ))
-            })?;
+                    ))
+                })?;
         }
         Ok(Some(existing))
     }
@@ -302,8 +303,9 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         // Fast path: SQLite cache — zero git tree walks when populated.
         if let Some(fts) = self.fts {
-            if fts.feedback_count() > 0 {
-                if let Ok(entries) = fts.list_all_feedback() {
+            let cache_key = crate::caches::key(self.repo, ref_name);
+            if fts.feedback_cache_count(&cache_key) > 0 {
+                if let Ok(entries) = fts.list_feedback_cache(&cache_key) {
                     return Ok(entries);
                 }
             }
@@ -330,7 +332,8 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         // Populate the SQLite cache for the next call — best effort.
         if !entries.is_empty() {
             if let Some(fts) = self.fts {
-                let _ = fts.sync_feedback_entries(&entries);
+                let _ =
+                    fts.replace_feedback_cache(&crate::caches::key(self.repo, ref_name), &entries);
             }
         }
 

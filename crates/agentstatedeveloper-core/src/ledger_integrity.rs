@@ -147,7 +147,7 @@ pub fn ledger_counts(
     let (cache, missing_from_asg) = match fts {
         Some(fts) => {
             let ids = fts
-                .ledger_cache_entry_ids(ref_name)
+                .ledger_cache_entry_ids(&crate::caches::key(repo, ref_name))
                 .map_err(|e| AsdError::Other(format!("read ledger cache: {e}")))?;
             let missing = ids.iter().filter(|id| !asg.contains(*id)).count();
             (Some(ids.len()), missing)
@@ -199,7 +199,7 @@ pub fn missing_ledger_entries(
     };
     let asg = asg_ledger_entry_ids(&engine.repo, &engine.judgment_ref);
     let (entries, unparseable) = fts
-        .all_ledger_entries(&engine.judgment_ref)
+        .all_ledger_entries(&crate::caches::key(&engine.repo, &engine.judgment_ref))
         .map_err(|e| AsdError::Other(format!("read ledger cache: {e}")))?;
     Ok((
         entries

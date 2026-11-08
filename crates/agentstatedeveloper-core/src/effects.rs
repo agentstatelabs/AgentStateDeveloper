@@ -406,9 +406,10 @@ impl<'a> EffectStore for AsgEffectStore<'a> {
     fn get_effects(&self, ref_name: &str, symbol_id: &str) -> Result<Option<EffectDecl>> {
         // Fast path: SQLite cache, which holds what reads see (the judgment
         // laid over the local record).
+        let cache_key = crate::caches::key(self.repo, ref_name);
         if let Some(fts) = self.fts {
-            if fts.effects_cached_for(symbol_id, ref_name) {
-                if let Ok(opt) = fts.get_effects_for(symbol_id, ref_name) {
+            if fts.effects_cached_for(symbol_id, &cache_key) {
+                if let Ok(opt) = fts.get_effects_for(symbol_id, &cache_key) {
                     return Ok(opt);
                 }
             }
@@ -433,7 +434,7 @@ impl<'a> EffectStore for AsgEffectStore<'a> {
         };
         if let Some(ref decl) = result {
             if let Some(fts) = self.fts {
-                let _ = fts.upsert_effects(symbol_id, ref_name, decl);
+                let _ = fts.upsert_effects(symbol_id, &cache_key, decl);
             }
         }
         Ok(result)
@@ -551,7 +552,8 @@ impl<'a> EffectStore for AsgEffectStore<'a> {
                 )
             };
             if let Some(seen) = seen {
-                let _ = fts.upsert_effects(symbol_id, ref_name, &seen);
+                let _ =
+                    fts.upsert_effects(symbol_id, &crate::caches::key(self.repo, ref_name), &seen);
             }
         }
         Ok(())

@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod audit;
 pub mod brief;
+pub mod caches;
 pub mod calibration;
 pub mod candidates;
 pub mod community;

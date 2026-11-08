@@ -242,7 +242,7 @@ pub fn repair_asg_with_cache(
             }
             if let Some(fts) = fts {
                 for entry in &kept {
-                    fts.upsert_ledger_entry(entry, judgment)
+                    fts.upsert_ledger_entry(entry, &crate::caches::key(repo, judgment))
                         .map_err(|e| crate::error::AsdError::Other(format!("ledger cache: {e}")))?;
                 }
             }

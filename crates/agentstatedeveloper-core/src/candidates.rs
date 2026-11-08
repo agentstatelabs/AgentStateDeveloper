@@ -1678,7 +1678,10 @@ pub fn apply_constraint_penalties(
     // candidate's file matches at least one glob. Entries without scope
     // apply globally (preserves the original Plan C t-003 semantics).
     if let Some(fts) = engine.fts.as_ref() {
-        if let Ok(pairs) = fts.symbols_with_constraint_penalties_scoped(&engine.judgment_ref) {
+        if let Ok(pairs) = fts.symbols_with_constraint_penalties_scoped(&crate::caches::key(
+            &engine.repo,
+            &engine.judgment_ref,
+        )) {
             if !pairs.is_empty() {
                 // Build sym_id → Vec<Option<Vec<String>>> so the same
                 // symbol may have several penalty entries (e.g. one global
