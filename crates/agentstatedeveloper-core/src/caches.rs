@@ -194,6 +194,24 @@ pub fn is_current(repo: &Repository, fts: &SearchFtsDb, local_ref: &str) -> bool
             .is_ok_and(|head| fts.meta_get(&head_key(repo)) == Some(head.to_hex()))
 }
 
+/// The records filed under each of `sids` (`symbol_path(sid)` → a map of
+/// id → record) at `at`, read in one batch.
+fn per_symbol<T: serde::de::DeserializeOwned>(
+    repo: &Repository,
+    at: &str,
+    sids: &[String],
+    symbol_path: fn(&str) -> String,
+) -> Result<Vec<T>> {
+    let sym_paths: Vec<String> = sids.iter().map(|s| symbol_path(s)).collect();
+    Ok(crate::layout::get_many(repo, at, &sym_paths)?
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_object().cloned())
+        .flat_map(|per| per.into_values())
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
 /// Bring the judgment caches up to the judgment head: nothing when they
 /// mirror it already, the rows of each symbol whose judgment changed since
 /// the recorded head, or everything ([`rebuild`]) when there is no usable
@@ -228,15 +246,8 @@ pub fn catch_up(repo: &Repository, fts: &SearchFtsDb, local_ref: &str) -> Result
         .into_iter()
         .collect();
     if !ledger_sids.is_empty() {
-        let entries: Vec<LedgerEntry> = ledger_sids
-            .iter()
-            .flat_map(|sid| {
-                let per = tree(repo, &head, &paths::ledger_symbol_path(sid));
-                per.into_values()
-                    .filter_map(|v| serde_json::from_value::<LedgerEntry>(v).ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let entries: Vec<LedgerEntry> =
+            per_symbol(repo, &head, &ledger_sids, paths::ledger_symbol_path)?;
         sync.ledger_rows = entries.len();
         fts.replace_ledger_rows_for(&key(repo, judgment_ref), &ledger_sids, &entries)
             .map_err(cache_err)?;
@@ -247,15 +258,8 @@ pub fn catch_up(repo: &Repository, fts: &SearchFtsDb, local_ref: &str) -> Result
         .into_iter()
         .collect();
     if !feedback_sids.is_empty() {
-        let entries: Vec<FeedbackEntry> = feedback_sids
-            .iter()
-            .flat_map(|sid| {
-                tree(repo, &head, &paths::feedback_symbol_path(sid))
-                    .into_values()
-                    .filter_map(|v| serde_json::from_value::<FeedbackEntry>(v).ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let entries: Vec<FeedbackEntry> =
+            per_symbol(repo, &head, &feedback_sids, paths::feedback_symbol_path)?;
         sync.feedback_rows = entries.len();
         fts.replace_feedback_rows_for(&key(repo, judgment_ref), &feedback_sids, &entries)
             .map_err(cache_err)?;
@@ -273,11 +277,24 @@ pub fn catch_up(repo: &Repository, fts: &SearchFtsDb, local_ref: &str) -> Result
         ));
     }
     if !effect_sids.is_empty() {
-        use crate::effects::EffectStore;
-        let store = crate::effects::AsgEffectStore::new(repo);
+        // Each side read in one batch, then laid over as reads do.
         let effects_key = key(repo, local_ref);
-        for sid in &effect_sids {
-            match store.get_effects(local_ref, sid)? {
+        let sids: Vec<&String> = effect_sids.iter().collect();
+        let at = |f: fn(&str) -> String| sids.iter().map(|s| f(s)).collect::<Vec<_>>();
+        let local = crate::layout::get_many(repo, local_ref, &at(paths::effects_path))?;
+        let declared = crate::layout::get_many(repo, &head, &at(paths::effects_declared_path))?;
+        let evidence = crate::layout::get_many(repo, &head, &at(paths::effect_evidence_path))?;
+        fn parse<T: serde::de::DeserializeOwned>(v: Option<Value>) -> Option<T> {
+            v.and_then(|v| serde_json::from_value(v).ok())
+        }
+        for (((sid, local), declared), evidence) in
+            sids.into_iter().zip(local).zip(declared).zip(evidence)
+        {
+            let judgment = crate::effects::EffectJudgment {
+                declared: parse(declared),
+                evidence: parse(evidence),
+            };
+            match crate::effects::overlay(sid, parse(local), &judgment) {
                 Some(decl) => fts.upsert_effects(sid, &effects_key, &decl),
                 None => fts.delete_effects_for(std::slice::from_ref(sid), &effects_key),
             }

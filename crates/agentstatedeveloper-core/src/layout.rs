@@ -595,6 +595,33 @@ pub(crate) fn fold_other_namespaces(
     Ok(todo.into_iter().map(|(ns, _, _)| ns).zip(counts).collect())
 }
 
+/// The values at `paths` in the tree at `at`, in order (`None` where there
+/// is none). A few are read one by one. Many are read a parent subtree at a
+/// time: each read of a record loads its parent map whole, so reading many
+/// records of one big map (40,000 effects records) one by one is quadratic.
+/// (AgentStateGraph's `get_json_many` copies the parent map for every path,
+/// which is quadratic in memory instead.)
+pub(crate) fn get_many(
+    repo: &Repository,
+    at: &str,
+    paths: &[String],
+) -> Result<Vec<Option<Value>>> {
+    const ONE_BY_ONE: usize = 32;
+    if paths.len() <= ONE_BY_ONE {
+        return Ok(paths.iter().map(|p| repo.get_json(at, p).ok()).collect());
+    }
+    let mut parents: std::collections::HashMap<&str, Map<String, Value>> = Default::default();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let (parent, key) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
+        if !parents.contains_key(parent) {
+            parents.insert(parent, read_seed(repo, at, parent)?);
+        }
+        out.push(parents[parent].get(key).cloned());
+    }
+    Ok(out)
+}
+
 /// The object id of `path` in the tree at `at`, if it exists.
 fn subtree_id(repo: &Repository, at: &str, path: &str) -> Option<agentstategraph_core::ObjectId> {
     repo.get(at, path).ok().map(|o| o.id())
@@ -751,12 +778,13 @@ pub(crate) fn sync_compat(
     }
     if !effects_changed.is_empty() {
         // Only the changed records, two-way: adds and newer revisions.
-        let mut records = Map::new();
-        for sid in &effects_changed {
-            if let Ok(v) = compat.get_json(&compat_head, &paths::effects_path(sid)) {
-                records.insert(sid.clone(), v);
-            }
-        }
+        let sids: Vec<&String> = effects_changed.iter().collect();
+        let record_paths: Vec<String> = sids.iter().map(|s| paths::effects_path(s)).collect();
+        let records: Map<String, Value> = sids
+            .into_iter()
+            .zip(get_many(&compat, &compat_head, &record_paths)?)
+            .filter_map(|(sid, v)| Some((sid.clone(), v?)))
+            .collect();
         let (declared, evidence) = legacy_effect_judgment(&records);
         let mut source = JudgmentTrees::default();
         *source.tree_mut(&EFFECTS_DECLARED) = declared;
@@ -796,7 +824,10 @@ pub(crate) fn sync_compat(
             }
         }
         // Effects: lay the judgment over the records of the symbols whose
-        // judgment moved since the last sync (all of them, the first time).
+        // judgment, or whose record here, moved since the last sync (all of
+        // them, the first time). Only a symbol with judgment can need it.
+        let declared = read_seed(repo, &judgment_head, &EFFECTS_DECLARED.path())?;
+        let evidence = read_seed(repo, &judgment_head, &EFFECT_EVIDENCE.path())?;
         let mut sids = std::collections::BTreeSet::new();
         for kind in [EFFECTS_DECLARED, EFFECT_EVIDENCE] {
             sids.extend(changed_symbols(
@@ -807,21 +838,21 @@ pub(crate) fn sync_compat(
             ));
         }
         sids.extend(effects_changed.iter().cloned());
-        for sid in sids {
-            let read = |path: String| repo.get_json(&judgment_head, &path).ok();
+        sids.retain(|sid| declared.contains_key(sid) || evidence.contains_key(sid));
+        let sids: Vec<String> = sids.into_iter().collect();
+        let record_paths: Vec<String> = sids.iter().map(|s| paths::effects_path(s)).collect();
+        let records = get_many(&compat, &compat_head, &record_paths)?;
+        for (sid, record) in sids.iter().zip(records) {
             let judgment = crate::effects::EffectJudgment {
-                declared: read(paths::effects_declared_path(&sid))
-                    .and_then(|v| serde_json::from_value(v).ok()),
-                evidence: read(paths::effect_evidence_path(&sid))
-                    .and_then(|v| serde_json::from_value(v).ok()),
+                declared: declared
+                    .get(sid)
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
+                evidence: evidence
+                    .get(sid)
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
             };
-            if judgment.declared.is_none() && judgment.evidence.is_none() {
-                continue;
-            }
-            let theirs: Option<crate::schema::EffectDecl> = compat
-                .get_json(&compat_head, &paths::effects_path(&sid))
-                .ok()
-                .and_then(|v| serde_json::from_value(v).ok());
+            let theirs: Option<crate::schema::EffectDecl> =
+                record.and_then(|v| serde_json::from_value(v).ok());
             let Some(merged) = crate::effects::overlay(&sid, theirs.clone(), &judgment) else {
                 continue;
             };
@@ -925,41 +956,43 @@ fn refresh_compat_ledger_cache(
     judgment_at: &str,
     fts: &SearchFtsDb,
 ) {
-    let ledger = paths::ledger_root();
-    let before = child_ids(compat, compat_before, &ledger);
-    for (sid, id) in child_ids(repo, judgment_at, &ledger) {
-        if before.get(&sid) == Some(&id) {
-            continue;
-        }
-        let path = paths::ledger_symbol_path(&sid);
-        let old = child_ids(compat, compat_before, &path);
-        let Ok(Value::Object(entries)) = repo.get_tree(judgment_at, &path) else {
-            continue;
+    // The symbols whose subtree changed, then their entries on both sides,
+    // each side read in one batch.
+    let changed_entries = |root: &str, symbol_path: fn(&str) -> String| -> Vec<Value> {
+        let before = child_ids(compat, compat_before, root);
+        let sids: Vec<String> = child_ids(repo, judgment_at, root)
+            .into_iter()
+            .filter(|(sid, id)| before.get(sid) != Some(id))
+            .map(|(sid, _)| sid)
+            .collect();
+        let sym_paths: Vec<String> = sids.iter().map(|s| symbol_path(s)).collect();
+        let (Ok(old), Ok(new)) = (
+            get_many(compat, compat_before, &sym_paths),
+            get_many(repo, judgment_at, &sym_paths),
+        ) else {
+            return Vec::new();
         };
-        let new_ids = child_ids(repo, judgment_at, &path);
-        for (entry_id, v) in entries {
-            if old.contains_key(&entry_id) && old.get(&entry_id) == new_ids.get(&entry_id) {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_value::<crate::schema::LedgerEntry>(v) {
-                let _ = fts.upsert_ledger_entry(&entry, LOCAL_REF);
-            }
+        old.into_iter()
+            .zip(new)
+            .flat_map(|(old, new)| {
+                let old = old.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                let new = new.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                new.into_iter()
+                    .filter(|(id, v)| old.get(id) != Some(v))
+                    .map(|(_, v)| v)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    for v in changed_entries(&paths::ledger_root(), paths::ledger_symbol_path) {
+        if let Ok(entry) = serde_json::from_value::<crate::schema::LedgerEntry>(v) {
+            let _ = fts.upsert_ledger_entry(&entry, LOCAL_REF);
         }
     }
-    let feedback = format!("{}/feedback", paths::ASD_ROOT);
-    let before = child_ids(compat, compat_before, &feedback);
-    for (sid, id) in child_ids(repo, judgment_at, &feedback) {
-        if before.get(&sid) == Some(&id) {
-            continue;
-        }
-        if let Ok(Value::Object(entries)) =
-            repo.get_tree(judgment_at, &paths::feedback_symbol_path(&sid))
-        {
-            for v in entries.into_values() {
-                if let Ok(entry) = serde_json::from_value::<crate::schema::FeedbackEntry>(v) {
-                    let _ = fts.upsert_feedback(&entry);
-                }
-            }
+    let feedback_root = format!("{}/feedback", paths::ASD_ROOT);
+    for v in changed_entries(&feedback_root, paths::feedback_symbol_path) {
+        if let Ok(entry) = serde_json::from_value::<crate::schema::FeedbackEntry>(v) {
+            let _ = fts.upsert_feedback(&entry);
         }
     }
 }
