@@ -183,6 +183,17 @@ fn changed(repo: &Repository, old: &str, new: &str, path: &str) -> BTreeSet<Stri
         .collect()
 }
 
+/// Whether the judgment caches mirror the judgment head now: the head they
+/// last caught up with is the current one. A store that isn't split has no
+/// judgment caches this build trusts.
+pub fn is_current(repo: &Repository, fts: &SearchFtsDb, local_ref: &str) -> bool {
+    let judgment_ref = crate::layout::judgment_ref(repo, local_ref);
+    judgment_ref != local_ref
+        && repo
+            .head(judgment_ref)
+            .is_ok_and(|head| fts.meta_get(&head_key(repo)) == Some(head.to_hex()))
+}
+
 /// Bring the judgment caches up to the judgment head: nothing when they
 /// mirror it already, the rows of each symbol whose judgment changed since
 /// the recorded head, or everything ([`rebuild`]) when there is no usable

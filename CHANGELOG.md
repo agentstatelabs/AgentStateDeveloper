@@ -46,6 +46,7 @@ Versions use semantic versioning.
 ### Added
 - **`asd gc --grace-secs <N>`** sets that grace period (default 600). `0` spares nothing: use it only when nothing else writes to the store. The library gains `Engine::open_sqlite_with_gc_grace`.
 - **`Engine::identity`** and the `store_id` module: a store's id, where it came from, and its namespace.
+- **`Engine::open_read_only`** and **`Engine::open_read_only_in(db, namespace)`** (Plan W t-008), for a reader serving a store it doesn't own: a hub, CTXone, `asd-serve` on someone else's store. Opening this way writes nothing: no `init`, no move, split or fold, no hydrate, no cache rebuild or warm-up, no sync for older binaries. A store no build has split is read as it is, the caches are opened read-only, and the judgment caches are read only while they mirror the judgment ref. A missing database is an error, and none is created. (AgentStateGraph has no read-only open of its own: on a store it has never opened, opening stamps its schema version.) `Engine::read_only` says which kind an engine is.
 - **`Engine::judgment_ref`** and `layout::judgment_ref(repo, ref)`: the ref a store's judgment is on (`judgment`, or `main` in a store that isn't split). Code that names the local ref for judgment, as every caller did, is routed there by the ledger, feedback and rebind stores. `RatifyOps` implementations get the judgment ref.
 
 ## [v1.4.9] — 2026-10-22

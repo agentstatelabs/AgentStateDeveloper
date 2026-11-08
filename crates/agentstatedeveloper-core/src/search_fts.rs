@@ -209,6 +209,19 @@ pub struct SearchFtsDb {
 }
 
 impl SearchFtsDb {
+    /// Open the caches in an existing `db_path` for reading only (Plan W
+    /// t-008): no table is created or migrated, and nothing can be written.
+    /// A read of a table the store doesn't have fails, and callers fall back
+    /// to the tree as they do on a cold cache.
+    pub fn open_read_only(db_path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        Ok(Self { conn })
+    }
+
     /// Open (or create) the FTS index in `db_path`.
     ///
     /// Pragmas are tuned adaptively based on DB file size.  Users can override

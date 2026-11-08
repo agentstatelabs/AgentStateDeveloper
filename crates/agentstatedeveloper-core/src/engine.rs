@@ -57,6 +57,12 @@ pub struct Engine {
     /// Who the store is (Plan W t-001): its id, and the namespace derived
     /// from it. `None` for in-memory engines.
     pub identity: Option<StoreIdentity>,
+    /// Opened with [`open_read_only`](Self::open_read_only): nothing was
+    /// brought into place, and nothing is synced when it goes away.
+    pub read_only: bool,
+    /// Whether the judgment caches in `fts` mirror the judgment ref, so the
+    /// judgment stores may read them ([`judgment_cache`](Self::judgment_cache)).
+    judgment_caches_current: bool,
 }
 
 impl Engine {
@@ -96,12 +102,18 @@ impl Engine {
         }
         let judgment_ref = crate::layout::judgment_ref(&repo, LOCAL_REF).to_string();
         // Plan W t-005: the judgment caches catch up with whatever changed
-        // the judgment ref since they last did.
-        if let Some(fts) = fts.as_ref()
-            && let Err(e) = crate::caches::catch_up(&repo, fts, LOCAL_REF)
-        {
-            eprintln!("asd: judgment caches not brought up to date (non-fatal): {e}");
-        }
+        // the judgment ref since they last did. Until they have, the
+        // judgment stores read the tree.
+        let judgment_caches_current = match fts.as_ref() {
+            Some(fts) => match crate::caches::catch_up(&repo, fts, LOCAL_REF) {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("asd: judgment caches not brought up to date (non-fatal): {e}");
+                    false
+                }
+            },
+            None => false,
+        };
 
         let engine = Self {
             repo,
@@ -113,6 +125,8 @@ impl Engine {
             db_path: Some(db_path.to_path_buf()),
             fts,
             identity: Some(identity),
+            read_only: false,
+            judgment_caches_current,
         };
 
         // Auto-hydrate from sidecar when the DB is empty (fresh clone or
@@ -203,7 +217,91 @@ impl Engine {
             db_path: None,
             fts: None,
             identity: None,
+            read_only: false,
+            judgment_caches_current: false,
         })
+    }
+
+    /// Open an existing store for reading only (DESIGN.md Plan W t-008), for
+    /// a reader serving a store it doesn't own: a hub, CTXone, `asd-serve`
+    /// on someone else's store. Unlike [`open_sqlite`](Self::open_sqlite) it
+    /// runs no `init`, moves, splits or folds nothing, doesn't hydrate,
+    /// rebuild or warm a cache, and doesn't sync the namespace older binaries
+    /// use; a store no build has split is read as it is. The caches are
+    /// opened read-only, and the judgment caches are read only while they
+    /// mirror the judgment ref.
+    ///
+    /// The store is the one in the namespace its id gives it, or, failing
+    /// that, its directory's ([`crate::store_id`]); see
+    /// [`open_read_only_in`](Self::open_read_only_in) to name it. A missing
+    /// database is an error, and none is created. (AgentStateGraph itself has
+    /// no read-only open: on a store it has never opened, opening stamps its
+    /// schema version.)
+    pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        let identity = StoreIdentity::for_db(db_path).ok();
+        let candidates: Vec<agentstategraph_core::Namespace> = identity
+            .iter()
+            .flat_map(|i| [i.namespace.clone(), i.directory_namespace.clone()])
+            .collect();
+        Self::open_read_only_from(db_path, candidates, identity)
+    }
+
+    /// [`open_read_only`](Self::open_read_only) of the store in `namespace`.
+    pub fn open_read_only_in(db_path: &Path, namespace: &str) -> Result<Self> {
+        let ns = agentstategraph_core::Namespace::new(namespace)
+            .map_err(|e| AsdError::Other(format!("namespace {namespace:?}: {e}")))?;
+        Self::open_read_only_from(db_path, vec![ns], None)
+    }
+
+    fn open_read_only_from(
+        db_path: &Path,
+        candidates: Vec<agentstategraph_core::Namespace>,
+        identity: Option<StoreIdentity>,
+    ) -> Result<Self> {
+        if !db_path.is_file() {
+            return Err(AsdError::Other(format!(
+                "no ASD store at {}",
+                db_path.display()
+            )));
+        }
+        let storage = SqliteStorage::open(db_path).map_err(|e| AsdError::Other(e.to_string()))?;
+        let base = Repository::new(Box::new(storage));
+        let tried: Vec<String> = candidates.iter().map(|n| n.as_str().to_string()).collect();
+        let repo = candidates
+            .into_iter()
+            .map(|ns| base.fork_namespace(ns))
+            .find(|r| r.head(LOCAL_REF).is_ok())
+            .ok_or_else(|| {
+                AsdError::Other(format!(
+                    "no ASD store in namespace(s) {} of {}",
+                    tried.join(", "),
+                    db_path.display()
+                ))
+            })?;
+        let judgment_ref = crate::layout::judgment_ref(&repo, LOCAL_REF).to_string();
+        let fts = SearchFtsDb::open_read_only(db_path).ok();
+        let judgment_caches_current = fts
+            .as_ref()
+            .is_some_and(|f| crate::caches::is_current(&repo, f, LOCAL_REF));
+        Ok(Self {
+            repo,
+            policy: Arc::new(PermissivePolicyGate),
+            audit: Arc::new(NullSink),
+            ref_name: LOCAL_REF.to_string(),
+            judgment_ref,
+            ratify: None,
+            db_path: Some(db_path.to_path_buf()),
+            fts,
+            identity,
+            read_only: true,
+            judgment_caches_current,
+        })
+    }
+
+    /// The cache connection the judgment stores (ledger, feedback, effects)
+    /// may read: `fts`, while the judgment caches mirror the judgment ref.
+    pub fn judgment_cache(&self) -> Option<&SearchFtsDb> {
+        self.fts.as_ref().filter(|_| self.judgment_caches_current)
     }
 
     pub fn set_policy(&mut self, policy: Arc<dyn PolicyGate>) {
@@ -396,6 +494,9 @@ impl Engine {
 /// next open retries.
 impl Drop for Engine {
     fn drop(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some(identity) = &self.identity
             && let Err(e) = crate::layout::sync_compat(&self.repo, identity, self.fts.as_ref())
         {

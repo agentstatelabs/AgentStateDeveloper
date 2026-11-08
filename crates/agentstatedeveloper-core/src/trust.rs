@@ -182,11 +182,10 @@ pub fn compute_trust_score(db_path: &Path) -> TrustScore {
     // "no annotations yet"). See AcmeFlow field-test feedback,
     // 2026-06-04.
     let annotated_symbol_count = SearchFtsDb::open(db_path).ok().map(|fts| {
-        // ref_name lives on Engine; reopen here to avoid threading it
-        // through ledger_signals. compute_trust_score is called once
-        // per status/probe/etc. invocation, so the extra open is
-        // negligible.
-        let ref_name = Engine::open_sqlite(db_path)
+        // The cache key lives on Engine; reopen here to avoid threading it
+        // through ledger_signals. Read-only (Plan W t-008): it only reads,
+        // and an open that settles the store again would be wasted work.
+        let ref_name = Engine::open_read_only(db_path)
             .map(|e| crate::caches::key(&e.repo, &e.judgment_ref))
             .unwrap_or_else(|_| "refs/heads/main".to_string());
         fts.annotated_symbol_count(&ref_name)

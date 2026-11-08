@@ -39,7 +39,8 @@ impl<'a> AsgEffectStore<'a> {
     pub fn from_engine(engine: &'a Engine) -> Self {
         Self {
             repo: &engine.repo,
-            fts: engine.fts.as_ref(),
+            // The judgment caches only while they mirror the judgment ref.
+            fts: engine.judgment_cache(),
         }
     }
 }
