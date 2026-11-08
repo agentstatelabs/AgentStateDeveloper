@@ -117,7 +117,7 @@ pub fn gather(engine: &Engine) -> std::io::Result<Gathered> {
     let ledger_prefix = format!("{}/ledger", ASD_ROOT);
     let ledger_tree = engine
         .repo
-        .get_tree(&ref_name, &ledger_prefix)
+        .get_tree(&engine.judgment_ref, &ledger_prefix)
         .unwrap_or(serde_json::Value::Null);
     let by_symbol = match ledger_tree {
         serde_json::Value::Object(map) => map,
@@ -717,7 +717,7 @@ fn stored_entries(
         std::collections::HashMap::new();
     let tree = match engine
         .repo
-        .get_tree(&engine.ref_name, &crate::paths::ledger_root())
+        .get_tree(&engine.judgment_ref, &crate::paths::ledger_root())
     {
         Ok(tree) => tree,
         Err(agentstategraph::RepoError::Tree(agentstategraph::tree::TreeError::PathNotFound(

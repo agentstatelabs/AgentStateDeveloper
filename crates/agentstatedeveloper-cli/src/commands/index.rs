@@ -245,7 +245,7 @@ pub fn run(cfg: &Config, args: IndexArgs) -> Result<()> {
         // Ledger — walk the full tree and bulk-insert into SQLite.
         let ledger_prefix = format!("{}/ledger", paths::ASD_ROOT);
         if let Ok(serde_json::Value::Object(by_symbol)) =
-            engine.repo.get_tree(&engine.ref_name, &ledger_prefix)
+            engine.repo.get_tree(&engine.judgment_ref, &ledger_prefix)
         {
             let mut ledger_pairs: Vec<(String, LedgerEntry)> = Vec::new();
             for (sym_id, per_symbol) in &by_symbol {
@@ -258,7 +258,7 @@ pub fn run(cfg: &Config, args: IndexArgs) -> Result<()> {
                 }
             }
             if !ledger_pairs.is_empty() {
-                if let Err(e) = fts.sync_ledger_entries(&ledger_pairs, &engine.ref_name) {
+                if let Err(e) = fts.sync_ledger_entries(&ledger_pairs, &engine.judgment_ref) {
                     eprintln!("asd: ledger cache sync warning: {e}");
                 }
             }

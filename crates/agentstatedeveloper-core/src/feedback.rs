@@ -222,6 +222,7 @@ impl<'a> AsgFeedbackStore<'a> {
 
 impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
     fn record(&self, ref_name: &str, entry: &FeedbackEntry, agent_id: &str) -> Result<()> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         // Git is always written first — it's the authoritative store.
         let path = paths::feedback_entry_path(&entry.symbol_id, &entry.entry_id);
         let value = serde_json::to_value(entry)?;
@@ -244,6 +245,7 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
 
     /// Hard-delete a verdict from BOTH stores. See the trait method.
     fn purge(&self, ref_name: &str, entry_id: &str) -> Result<Option<FeedbackEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         let Some(existing) = self
             .list_all(ref_name)?
             .into_iter()
@@ -281,6 +283,7 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
     }
 
     fn list_for_symbol(&self, ref_name: &str, symbol_id: &str) -> Result<Vec<FeedbackEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         let prefix = paths::feedback_symbol_path(symbol_id);
         match self.repo.get_tree(ref_name, &prefix) {
             Ok(serde_json::Value::Object(map)) => {
@@ -296,6 +299,7 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
     }
 
     fn list_all(&self, ref_name: &str) -> Result<Vec<FeedbackEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         // Fast path: SQLite cache — zero git tree walks when populated.
         if let Some(fts) = self.fts {
             if fts.feedback_count() > 0 {

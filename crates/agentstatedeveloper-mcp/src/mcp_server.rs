@@ -137,7 +137,7 @@ impl AsdMcpServer {
         // subtrees (one inner object per symbol; each value-of-key
         // is one entry).
         let (orphan_count, ledger_entry_count) =
-            match engine.repo.get_tree(&ref_name, &ledger_prefix) {
+            match engine.repo.get_tree(&engine.judgment_ref, &ledger_prefix) {
                 Ok(serde_json::Value::Object(by_symbol)) => {
                     let indexed_prefix = format!("{}/index/by-qname", ASD_PATH_PREFIX);
                     let indexed: std::collections::HashSet<String> =
@@ -1568,7 +1568,7 @@ impl AsdMcpServer {
     async fn ledger_find(&self, params: Parameters<LedgerFindParams>) -> String {
         let p = params.0;
         let engine = self.engine.lock().await;
-        let ref_name = engine.ref_name.clone();
+        let ref_name = engine.judgment_ref.clone();
         let prefix = format!("{}/ledger", ASD_PATH_PREFIX);
         let limit = p.limit.max(1) as usize;
 
@@ -4132,7 +4132,7 @@ impl AsdMcpServer {
                 _ => return err_json(&format!("symbol not found: {}", qname)),
             }
         } else {
-            let ref_name = &engine.ref_name;
+            let ref_name = &engine.judgment_ref;
             let tree = match engine.repo.get_tree(ref_name, "/asd/v1/ledger") {
                 Ok(v) => v,
                 _ => {

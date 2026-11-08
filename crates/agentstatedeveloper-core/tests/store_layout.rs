@@ -74,7 +74,7 @@ fn put_entry(repo: &Repository, id: &str, sid: &str, at: &str) {
 fn ledger_ids(engine: &Engine) -> Vec<String> {
     let mut ids: Vec<String> = engine
         .repo
-        .get_tree(&engine.ref_name, &paths::ledger_root())
+        .get_tree(&engine.judgment_ref, &paths::ledger_root())
         .ok()
         .and_then(|t| t.as_object().cloned())
         .into_iter()
@@ -176,7 +176,10 @@ fn an_older_store_moves_with_its_history_and_folds_in_default() {
     assert_eq!(
         engine
             .repo
-            .get_json("main", &paths::ledger_entry_path("sym_a", "e1"))
+            .get_json(
+                &engine.judgment_ref,
+                &paths::ledger_entry_path("sym_a", "e1")
+            )
             .unwrap()["created_at"],
         "2026-01-01T00:00:00Z"
     );
@@ -184,19 +187,43 @@ fn an_older_store_moves_with_its_history_and_folds_in_default() {
     assert_eq!(
         engine
             .repo
-            .get_json("main", &paths::ledger_entry_index_path("only-in-default"))
+            .get_json(
+                &engine.judgment_ref,
+                &paths::ledger_entry_index_path("only-in-default")
+            )
             .unwrap(),
         "sym_c"
     );
-    // The directory namespace is left for older binaries.
+    // The directory namespace is left for older binaries, with its history,
+    // and now mirrors the store's judgment: the default namespace's entry too.
     let old = older_binary(&project, "App");
-    assert_eq!(old.head("main").unwrap(), old_head);
+    let old_log: Vec<String> = old
+        .log("main", 50)
+        .unwrap()
+        .iter()
+        .map(|c| c.id.to_hex())
+        .collect();
+    assert!(old_log.contains(&old_head.to_hex()));
+    assert!(
+        old.get_json(
+            "main",
+            &paths::ledger_entry_path("sym_c", "only-in-default")
+        )
+        .is_ok()
+    );
 
     // Opening again changes nothing.
-    let head = engine.repo.head("main").unwrap();
+    let heads = |engine: &Engine| {
+        (
+            engine.repo.head("main").unwrap(),
+            engine.repo.head(&engine.judgment_ref).unwrap(),
+            old.head("main").unwrap(),
+        )
+    };
+    let before = heads(&engine);
     drop(engine);
     let engine = Engine::open_sqlite(&project.join(".asd-state.db")).unwrap();
-    assert_eq!(engine.repo.head("main").unwrap(), head);
+    assert_eq!(heads(&engine), before);
 }
 
 #[test]

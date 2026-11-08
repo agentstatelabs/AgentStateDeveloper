@@ -286,7 +286,7 @@ fn write_rebind(engine: &Engine, from_id: &str, to_id: &str, to_qname: &str) {
     engine
         .repo
         .set_json(
-            &engine.ref_name,
+            &engine.judgment_ref,
             &paths::rebind_path(from_id),
             &serde_json::to_value(&rebind).unwrap(),
             CommitOptions::new("test", IntentCategory::Refine, "rebind"),
@@ -353,7 +353,7 @@ fn sidecar_roundtrip_with_chained_rebinds() {
             e.symbol_id = "sym_b".to_string();
             src.repo
                 .set_json(
-                    &src.ref_name,
+                    &src.judgment_ref,
                     &paths::ledger_entry_path("sym_b", &e.entry_id),
                     &serde_json::to_value(&e).unwrap(),
                     CommitOptions::new("test", IntentCategory::Refine, "reparent"),
@@ -362,7 +362,7 @@ fn sidecar_roundtrip_with_chained_rebinds() {
             let _ = src
                 .repo
                 .delete(
-                    &src.ref_name,
+                    &src.judgment_ref,
                     &paths::ledger_entry_path("sym_a", &e.entry_id),
                     CommitOptions::new("test", IntentCategory::Refine, "delete old"),
                 )
@@ -383,7 +383,7 @@ fn sidecar_roundtrip_with_chained_rebinds() {
         e2.symbol_id = "sym_c".to_string();
         src.repo
             .set_json(
-                &src.ref_name,
+                &src.judgment_ref,
                 &paths::ledger_entry_path("sym_c", &e2.entry_id),
                 &serde_json::to_value(&e2).unwrap(),
                 CommitOptions::new("test", IntentCategory::Refine, "reparent"),
@@ -392,7 +392,7 @@ fn sidecar_roundtrip_with_chained_rebinds() {
         let _ = src
             .repo
             .delete(
-                &src.ref_name,
+                &src.judgment_ref,
                 &paths::ledger_entry_path("sym_b", &e2.entry_id),
                 CommitOptions::new("test", IntentCategory::Refine, "delete old"),
             )

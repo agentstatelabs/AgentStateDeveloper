@@ -57,7 +57,7 @@ fn lose_from_store(engine: &Engine, e: &LedgerEntry) {
         engine
             .repo
             .delete(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 &path,
                 CommitOptions::new("test", IntentCategory::Refine, "simulate loss"),
             )
@@ -129,7 +129,7 @@ fn restore_puts_lost_entries_back_and_sync_exports_them() {
             engine
                 .repo
                 .get_json(
-                    &engine.ref_name,
+                    &engine.judgment_ref,
                     &paths::ledger_entry_path(&e.symbol_id, &e.entry_id),
                 )
                 .unwrap(),
@@ -143,7 +143,7 @@ fn restore_puts_lost_entries_back_and_sync_exports_them() {
             engine
                 .repo
                 .get_json(
-                    &engine.ref_name,
+                    &engine.judgment_ref,
                     &paths::ledger_entry_index_path(&e.entry_id)
                 )
                 .unwrap(),
@@ -170,12 +170,12 @@ fn a_restore_lands_as_one_commit() {
     for e in &entries[..6] {
         lose_from_store(&engine, e);
     }
-    let before = engine.repo.log(&engine.ref_name, 10_000).unwrap().len();
+    let before = engine.repo.log(&engine.judgment_ref, 10_000).unwrap().len();
 
     let report = restore_missing_ledger_entries(&engine, "tester").unwrap();
     assert_eq!((report.missing, report.restored), (6, 6));
 
-    let log = engine.repo.log(&engine.ref_name, 10_000).unwrap();
+    let log = engine.repo.log(&engine.judgment_ref, 10_000).unwrap();
     assert_eq!(log.len() - before, 1, "one commit for the whole restore");
     assert!(
         log[0]
@@ -204,7 +204,7 @@ fn rebound_entry_is_not_reported_missing() {
     engine
         .repo
         .delete(
-            &engine.ref_name,
+            &engine.judgment_ref,
             &paths::ledger_entry_path(&e.symbol_id, &e.entry_id),
             CommitOptions::new("test", IntentCategory::Refine, "rebind"),
         )

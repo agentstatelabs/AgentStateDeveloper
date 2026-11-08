@@ -241,7 +241,7 @@ fn list(cfg: &Config, args: ListArgs) -> Result<()> {
     let id_map = index.build_id_map(&engine);
     let ledger_tree = engine
         .repo
-        .get_tree(&ref_name, "/asd/v1/ledger")
+        .get_tree(&engine.judgment_ref, "/asd/v1/ledger")
         .unwrap_or(serde_json::Value::Null);
     let by_symbol = match ledger_tree {
         serde_json::Value::Object(map) => map,

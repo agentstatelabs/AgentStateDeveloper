@@ -316,7 +316,7 @@ fn approve(cfg: &Config, args: ApproveArgs) -> Result<()> {
     let result = if let Some(ref ratify) = engine.ratify {
         ratify.approve_entry(
             &engine.repo,
-            &engine.ref_name,
+            &engine.judgment_ref,
             &args.entry_id,
             &args.approver,
             &args.approver_kind,
@@ -398,7 +398,7 @@ fn reject(cfg: &Config, args: RejectArgs) -> Result<()> {
     let result = if let Some(ref ratify) = engine.ratify {
         ratify.reject_entry(
             &engine.repo,
-            &engine.ref_name,
+            &engine.judgment_ref,
             &args.entry_id,
             &args.reviewer,
             &args.reviewer_kind,
@@ -480,7 +480,7 @@ fn withdraw(cfg: &Config, args: WithdrawArgs) -> Result<()> {
     let result = if let Some(ref ratify) = engine.ratify {
         ratify.withdraw_entry(
             &engine.repo,
-            &engine.ref_name,
+            &engine.judgment_ref,
             &args.entry_id,
             &args.author_id,
             &cfg.agent_id,

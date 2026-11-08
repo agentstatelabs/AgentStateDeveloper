@@ -218,7 +218,7 @@ fn a_line_shift_carries_ledger_entries_to_the_moved_symbol() {
         engine
             .repo
             .get_json(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 &format!("/asd/v1/ledger-idx/{}", entry.entry_id)
             )
             .unwrap(),

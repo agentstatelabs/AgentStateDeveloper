@@ -21,7 +21,9 @@
 //!
 //! We use (3): it is the cheapest signal that is also *complete* (fires
 //! exactly when a commit lands, for every write kind) and behaves
-//! identically for file-backed and in-memory engines. The audit log is a
+//! identically for file-backed and in-memory engines. A split store (Plan W)
+//! has two refs to watch: the local ref (index runs) and the judgment ref
+//! (ledger, feedback). The audit log is a
 //! separate JSONL file (not in the db), so it gets its own cheap gate:
 //! file size via `fs::metadata`, with the parsed event count as cursor.
 //!
@@ -114,21 +116,24 @@ impl EventHub {
 /// Poller cursor: last seen ref head + audit-log position.
 struct Baseline {
     head: Option<ObjectId>,
+    /// The judgment ref's head, in a split store.
+    judgment_head: Option<ObjectId>,
     audit_size: u64,
     audit_count: usize,
 }
 
 async fn snapshot_baseline(engine: &Weak<Mutex<Engine>>, audit: Option<&Path>) -> Baseline {
-    let head = match engine.upgrade() {
+    let (head, judgment_head) = match engine.upgrade() {
         Some(arc) => {
             let g = arc.lock().await;
-            g.repo.head(&g.ref_name).ok()
+            (g.repo.head(&g.ref_name).ok(), judgment_head(&g))
         }
-        None => None,
+        None => (None, None),
     };
     let (audit_size, audit_count) = audit.map(audit_cursor).unwrap_or((0, 0));
     Baseline {
         head,
+        judgment_head,
         audit_size,
         audit_count,
     }
@@ -173,9 +178,19 @@ async fn poll_loop(
             let g = engine_arc.lock().await;
             if let Ok(head) = g.repo.head(&g.ref_name) {
                 if baseline.head.as_ref() != Some(&head) {
-                    events.extend(commit_events(&g, baseline.head.as_ref()));
+                    events.extend(commit_events(&g, &g.ref_name, baseline.head.as_ref()));
                     baseline.head = Some(head);
                 }
+            }
+            if let Some(head) = judgment_head(&g)
+                && baseline.judgment_head.as_ref() != Some(&head)
+            {
+                events.extend(commit_events(
+                    &g,
+                    &g.judgment_ref,
+                    baseline.judgment_head.as_ref(),
+                ));
+                baseline.judgment_head = Some(head);
             }
         }
 
@@ -219,8 +234,19 @@ async fn poll_loop(
 /// `kind` is a `LedgerKind` snake_case name for ledger/thinking entries,
 /// or one of the stream-only kinds: `effect_declared`, `effect_verified`,
 /// `index_run`, `audit`, `commit`, `resync`.
-fn commit_events(engine: &Engine, last_head: Option<&ObjectId>) -> Vec<serde_json::Value> {
-    let log = match engine.repo.log(&engine.ref_name, LOG_WINDOW) {
+/// The judgment ref's head, when the store has one apart from the local ref.
+fn judgment_head(engine: &Engine) -> Option<ObjectId> {
+    (engine.judgment_ref != engine.ref_name)
+        .then(|| engine.repo.head(&engine.judgment_ref).ok())
+        .flatten()
+}
+
+fn commit_events(
+    engine: &Engine,
+    ref_name: &str,
+    last_head: Option<&ObjectId>,
+) -> Vec<serde_json::Value> {
+    let log = match engine.repo.log(ref_name, LOG_WINDOW) {
         Ok(l) => l,
         Err(_) => return Vec::new(),
     };
@@ -374,13 +400,16 @@ fn commit_events(engine: &Engine, last_head: Option<&ObjectId>) -> Vec<serde_jso
 fn load_ledger_entry(engine: &Engine, entry_id: &str) -> Option<LedgerEntry> {
     let idx = engine
         .repo
-        .get_json(&engine.ref_name, &paths::ledger_entry_index_path(entry_id))
+        .get_json(
+            &engine.judgment_ref,
+            &paths::ledger_entry_index_path(entry_id),
+        )
         .ok()?;
     let symbol_id = idx.as_str()?.to_string();
     let val = engine
         .repo
         .get_json(
-            &engine.ref_name,
+            &engine.judgment_ref,
             &paths::ledger_entry_path(&symbol_id, entry_id),
         )
         .ok()?;

@@ -9,7 +9,7 @@ use agentstategraph_storage::{DEFAULT_GC_GRACE, SqliteStorage};
 use crate::audit::{AuditEvent, AuditSink, NullSink, emit_audit, event_types};
 use crate::error::{AsdError, Result};
 use crate::index::{AsgIndexStore, IndexStore};
-use crate::layout::{LOCAL_REF, LayoutReport};
+use crate::layout::{JUDGMENT_REF, LOCAL_REF, LayoutReport};
 use crate::ledger::{AsgLedgerStore, LedgerStore, RatifyOps};
 use crate::policy::{
     Decision, PermissivePolicyGate, PolicyGate, PolicyStoreGate, Situation, actions,
@@ -34,7 +34,14 @@ pub struct Engine {
     pub repo: Repository,
     pub policy: Arc<dyn PolicyGate>,
     pub audit: Arc<dyn AuditSink>,
+    /// The local ref (`main`): the index, scratch, and everything else
+    /// regenerable. Callers name it for judgment too; the judgment stores
+    /// route to [`judgment_ref`](Self::judgment_ref) themselves
+    /// ([`crate::layout::judgment_ref`]).
     pub ref_name: String,
+    /// The ref judgment lives on (Plan W t-002): `judgment` in a split store,
+    /// `main` in one that isn't split.
+    pub judgment_ref: String,
     /// Commercial ratify operations (Team tier). `None` in the OSS binary —
     /// ledger approve/reject/withdraw return a commercial-feature error.
     /// Set by `asd-pro` at startup via [`Engine::set_ratify_ops`].
@@ -74,28 +81,27 @@ impl Engine {
         let identity = StoreIdentity::for_db(db_path)?;
         let repo = Repository::new(Box::new(storage)).with_namespace(identity.namespace.clone());
         let mut layout = LayoutReport::default();
-        crate::layout::rehome_before_init(&repo, &identity, &mut layout)?;
+        layout.rehomed_from = crate::layout::rehome(&repo, &identity)?;
         repo.init()?;
 
         // Open FTS connection once — reused by all stores for this engine's lifetime.
         let fts = SearchFtsDb::open(db_path).ok();
 
-        // Fold judgment from the store's other namespaces. A namespace that
-        // can't be folded must not stop the store opening: it is left as it
-        // was and tried again next time.
-        if let Err(e) = crate::layout::fold_after_init(&repo, &identity, fts.as_ref(), &mut layout)
-        {
-            eprintln!("asd: could not fold judgment from other namespaces (non-fatal): {e}");
-        }
-        for notice in layout.notices(&identity) {
+        // Split judgment onto its own ref, fold in other namespaces, and keep
+        // the namespace older binaries use in step (Plan W). Anything that
+        // fails here is reported and retried on the next open.
+        crate::layout::settle_after_init(&repo, &identity, fts.as_ref(), &mut layout);
+        for notice in layout.notices(Some(&identity)) {
             eprintln!("{notice}");
         }
+        let judgment_ref = crate::layout::judgment_ref(&repo, LOCAL_REF).to_string();
 
         let engine = Self {
             repo,
             policy: Arc::new(PermissivePolicyGate),
             audit: Arc::new(NullSink),
             ref_name: LOCAL_REF.to_string(),
+            judgment_ref,
             ratify: None,
             db_path: Some(db_path.to_path_buf()),
             fts,
@@ -179,11 +185,13 @@ impl Engine {
         let storage = SqliteStorage::in_memory().map_err(|e| AsdError::Other(e.to_string()))?;
         let repo = Repository::new(Box::new(storage));
         repo.init()?;
+        crate::layout::split(&repo, None)?;
         Ok(Self {
             repo,
             policy: Arc::new(PermissivePolicyGate),
             audit: Arc::new(NullSink),
             ref_name: LOCAL_REF.to_string(),
+            judgment_ref: JUDGMENT_REF.to_string(),
             ratify: None,
             db_path: None,
             fts: None,
@@ -370,6 +378,25 @@ impl Engine {
             fts_rebuilt,
             skipped: false,
         })
+    }
+}
+
+/// What this process wrote to the judgment ref goes to the namespace older
+/// `asd` binaries use before the engine goes away, so the next open (theirs
+/// or ours) finds the two in step and has nothing to write. Opening only
+/// writes when an older binary changed something. See
+/// [`crate::layout::sync_compat`]. Failures are reported, never raised: the
+/// next open retries.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(identity) = &self.identity
+            && let Err(e) = crate::layout::sync_compat(&self.repo, identity, self.fts.as_ref())
+        {
+            eprintln!(
+                "asd: could not sync namespace {} for older asd binaries (non-fatal): {e}",
+                identity.directory_namespace.as_str()
+            );
+        }
     }
 }
 

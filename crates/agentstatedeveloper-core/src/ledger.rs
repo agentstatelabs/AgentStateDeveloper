@@ -171,6 +171,7 @@ impl<'a> AsgLedgerStore<'a> {
 
 impl<'a> LedgerStore for AsgLedgerStore<'a> {
     fn append_entry(&self, ref_name: &str, entry: &LedgerEntry, agent_id: &str) -> Result<()> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         let path = paths::ledger_entry_path(&entry.symbol_id, &entry.entry_id);
         let value = serde_json::to_value(entry)?;
         let mut opts = CommitOptions::new(
@@ -213,6 +214,7 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
         ref_name: &str,
         symbol_id: &str,
     ) -> Result<Vec<LedgerEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         // Fast path: SQLite cache — zero git tree walks when populated.
         if let Some(fts) = self.fts {
             if fts.ledger_entry_count_for(symbol_id, ref_name) > 0 {
@@ -303,14 +305,25 @@ pub(crate) fn tag_orphaned_entries(
 ) -> Result<OrphanTags> {
     use chrono::Utc;
 
+    // The index is on the local ref; the ledger it tags is judgment.
+    let index_ref = ref_name;
+    let ref_name = crate::layout::judgment_ref(repo, ref_name);
     let (spec, fork) = crate::subtree::speculate_at_head(repo, ref_name, "asd-tag-orphans")?;
+    let index_at = if ref_name == index_ref {
+        fork.clone()
+    } else {
+        index_ref.to_string()
+    };
     let staged = (|| -> Result<OrphanTags> {
         // Every symbol_id currently in the index.
-        let indexed: HashSet<String> =
-            crate::subtree::read_seed(repo, &fork, &format!("{}/index/by-qname", paths::ASD_ROOT))?
-                .values()
-                .filter_map(|v| v.get("symbol_id")?.as_str().map(|s| s.to_string()))
-                .collect();
+        let indexed: HashSet<String> = crate::subtree::read_seed(
+            repo,
+            &index_at,
+            &format!("{}/index/by-qname", paths::ASD_ROOT),
+        )?
+        .values()
+        .filter_map(|v| v.get("symbol_id")?.as_str().map(|s| s.to_string()))
+        .collect();
         let mut ledger = crate::subtree::read_seed(repo, &fork, &paths::ledger_root())?;
 
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");

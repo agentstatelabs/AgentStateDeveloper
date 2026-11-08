@@ -130,6 +130,7 @@ pub(crate) fn build_ledger_fts_data(
     ref_name: &str,
 ) -> HashMap<String, (String, String)> {
     use crate::schema::{LedgerEntry, LedgerKind};
+    let ref_name = crate::layout::judgment_ref(repo, ref_name);
     let ledger_prefix = format!("{}/ledger", crate::paths::ASD_ROOT);
     match repo.get_tree(ref_name, &ledger_prefix) {
         Ok(serde_json::Value::Object(by_symbol)) => {
@@ -854,6 +855,21 @@ pub fn run_index(
         .is_some_and(|(store_dir, root)| store_dir == root);
 
     let (spec1, fork) = crate::subtree::speculate_at_head(repo, ref_name, "asd-index-pass1")?;
+    // Ledger entries that follow a moved symbol are judgment: in a split
+    // store they move on the judgment ref, in a commit of their own.
+    let judgment = crate::layout::judgment_ref(repo, ref_name);
+    let (ledger_spec, ledger_fork) = if judgment == ref_name {
+        (spec1, fork.clone())
+    } else {
+        match crate::subtree::speculate_at_head(repo, judgment, "asd-index-ledger") {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = repo.discard_speculation(spec1);
+                return Err(e);
+            }
+        }
+    };
+    let ledger_split = ledger_spec != spec1;
     let flushed = (|| -> Result<Pass1> {
         let mut qname_tree = crate::subtree::read_seed(repo, &fork, "/asd/v1/index/by-qname")?;
         let mut effects_tree = crate::subtree::read_seed(repo, &fork, "/asd/v1/effects")?;
@@ -867,8 +883,8 @@ pub fn run_index(
         let mut pass1 = Pass1::default();
         settle_stale(
             repo,
-            spec1,
-            &fork,
+            ledger_spec,
+            &ledger_fork,
             StaleScope {
                 produced_qnames: &run_qnames.iter().map(|(q, _)| q.as_str()).collect(),
                 produced: &indexed_symbols,
@@ -941,6 +957,9 @@ pub fn run_index(
         Ok(p) => p,
         Err(e) => {
             let _ = repo.discard_speculation(spec1);
+            if ledger_split {
+                let _ = repo.discard_speculation(ledger_spec);
+            }
             return Err(e);
         }
     };
@@ -969,8 +988,39 @@ pub fn run_index(
             .map(|sha| vec![format!("{TAG_GIT_REVISION}{sha}")])
             .unwrap_or_default(),
     );
-    repo.commit_speculation(spec1, opts1)
-        .map_err(|e| AsdError::Other(e.to_string()))?;
+    if let Err(e) = repo.commit_speculation(spec1, opts1) {
+        if ledger_split {
+            let _ = repo.discard_speculation(ledger_spec);
+        }
+        return Err(AsdError::Other(e.to_string()));
+    }
+    if ledger_split {
+        if pass1.ledger_staged {
+            let opts = CommitOptions::new(
+                agent_id,
+                IntentCategory::Refine,
+                format!(
+                    "asd index: {} ledger entr{} follow{} {} moved symbol(s)",
+                    pass1.rebound_entries.len(),
+                    if pass1.rebound_entries.len() == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                    if pass1.rebound_entries.len() == 1 {
+                        "s"
+                    } else {
+                        ""
+                    },
+                    pass1.rebound
+                ),
+            );
+            repo.commit_speculation(ledger_spec, opts)
+                .map_err(|e| AsdError::Other(format!("move ledger entries: {e}")))?;
+        } else {
+            let _ = repo.discard_speculation(ledger_spec);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Pass 2: extract call edges, resolve, write callees+callers as two
@@ -1264,14 +1314,16 @@ pub fn run_index(
                 if let Err(e) = fts.delete_effects_for(&gone, ref_name) {
                     cache_sync_warnings.push(format!("effects cache prune failed: {e}"));
                 }
+                // The ledger cache follows the ledger, on the judgment ref.
+                let judgment = crate::layout::judgment_ref(repo, ref_name);
                 for entry in &pass1.rebound_entries {
-                    if let Err(e) = fts.upsert_ledger_entry(entry, ref_name) {
+                    if let Err(e) = fts.upsert_ledger_entry(entry, judgment) {
                         cache_sync_warnings.push(format!("ledger cache rebind failed: {e}"));
                         break;
                     }
                 }
                 for entry in orphan_tags.tagged.iter().chain(&orphan_tags.untagged) {
-                    if let Err(e) = fts.upsert_ledger_entry(entry, ref_name) {
+                    if let Err(e) = fts.upsert_ledger_entry(entry, judgment) {
                         cache_sync_warnings.push(format!("ledger cache orphan tag failed: {e}"));
                         break;
                     }
@@ -1487,6 +1539,8 @@ struct Pass1 {
     /// Ids whose effects record went with no symbol left to describe.
     orphaned_effects: Vec<String>,
     code_entries_pruned: usize,
+    /// Whether ledger entries were staged on the ledger speculation.
+    ledger_staged: bool,
 }
 
 /// What one run covered, for deciding what of the stored index it can call
@@ -1511,13 +1565,14 @@ struct StaleScope<'a> {
 ///   before, so nothing anyone recorded is dropped and its ledger keeps
 ///   exporting. Its code entries go in [`prune_orphans`].
 ///
-/// The ledger and ledger-idx subtrees are written once, in the same
-/// speculation, and only when an entry moved.
+/// The ledger and ledger-idx subtrees are written once, on `ledger_spec`
+/// (forked at `ledger_fork`: the judgment ref's speculation in a split
+/// store, pass 1's otherwise), and only when an entry moved.
 #[allow(clippy::too_many_arguments)]
 fn settle_stale(
     repo: &Repository,
-    spec: agentstategraph::SpecHandle,
-    fork: &str,
+    ledger_spec: agentstategraph::SpecHandle,
+    ledger_fork: &str,
     scope: StaleScope<'_>,
     qname_tree: &mut serde_json::Map<String, Value>,
     effects_tree: &mut serde_json::Map<String, Value>,
@@ -1542,6 +1597,7 @@ fn settle_stale(
     if stale.is_empty() {
         return Ok(());
     }
+    let (spec, fork) = (ledger_spec, ledger_fork);
     let mut ledger = crate::subtree::read_seed(repo, fork, &paths::ledger_root())?;
     let mut ledger_index: Option<serde_json::Map<String, Value>> = None;
 
@@ -1608,6 +1664,7 @@ fn settle_stale(
             .map_err(|e| AsdError::Other(e.to_string()))?;
         repo.spec_set_json(spec, &paths::ledger_index_root(), &Value::Object(index))
             .map_err(|e| AsdError::Other(e.to_string()))?;
+        pass1.ledger_staged = true;
     }
     Ok(())
 }

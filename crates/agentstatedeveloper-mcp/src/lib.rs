@@ -959,7 +959,7 @@ async fn list_ledger(
 /// lockstep on how the flat cross-symbol listing is produced.
 fn all_ledger_entries(engine: &Engine) -> Vec<agentstatedeveloper_core::LedgerEntry> {
     let prefix = format!("{}/ledger", agentstatedeveloper_core::ASD_PATH_PREFIX);
-    let tree = match engine.repo.get_tree(&engine.ref_name, &prefix) {
+    let tree = match engine.repo.get_tree(&engine.judgment_ref, &prefix) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
@@ -1229,7 +1229,7 @@ async fn approve_entry(
     let result = match engine.ratify.as_ref() {
         Some(ratify) => ratify.approve_entry(
             &engine.repo,
-            &ref_name,
+            &engine.judgment_ref,
             &entry_id,
             &body.approver,
             &body.approver_kind,
@@ -1291,7 +1291,7 @@ async fn reject_entry(
     let result = match engine.ratify.as_ref() {
         Some(ratify) => ratify.reject_entry(
             &engine.repo,
-            &ref_name,
+            &engine.judgment_ref,
             &entry_id,
             &body.reviewer,
             &body.reviewer_kind,
@@ -1354,7 +1354,7 @@ async fn withdraw_entry(
     let result = match engine.ratify.as_ref() {
         Some(ratify) => ratify.withdraw_entry(
             &engine.repo,
-            &ref_name,
+            &engine.judgment_ref,
             &entry_id,
             &body.author_id,
             &body.agent_id,

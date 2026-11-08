@@ -118,7 +118,7 @@ fn rebind_record_is_written_with_correct_fields() {
     let rebind_path = paths::rebind_path(&sym_a.symbol_id);
     let val = engine
         .repo
-        .get_json(&engine.ref_name, &rebind_path)
+        .get_json(&engine.judgment_ref, &rebind_path)
         .expect("get rebind record");
     let rebind: Rebind = serde_json::from_value(val).expect("deserialize rebind");
 
@@ -151,7 +151,7 @@ fn rebind_with_no_entries_is_idempotent() {
     let rebind_path = paths::rebind_path(&sym_a.symbol_id);
     engine
         .repo
-        .get_json(&engine.ref_name, &rebind_path)
+        .get_json(&engine.judgment_ref, &rebind_path)
         .expect("rebind record written even with no entries");
 }
 
@@ -178,6 +178,6 @@ fn rebind_to_unknown_qname_does_not_write_rebind_record() {
 
     // Verify no rebind record exists (we never called do_rebind).
     let rebind_path = paths::rebind_path(&sym_a.symbol_id);
-    let result = engine.repo.get_json(&engine.ref_name, &rebind_path);
+    let result = engine.repo.get_json(&engine.judgment_ref, &rebind_path);
     assert!(result.is_err(), "no rebind record written when B not found");
 }
