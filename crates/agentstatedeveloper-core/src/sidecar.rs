@@ -201,16 +201,17 @@ pub fn sync_to_dir(repo: &Repository, ref_name: &str, dir: &Path) -> Result<Sync
     fs::create_dir_all(&rebinds_dir)?;
     fs::create_dir_all(&meta_dir)?;
 
-    // Effects: one file per EffectDecl at /asd/v1/effects/<symbol_id>.
+    // Effects: one file per EffectDecl at /asd/v1/effects/<symbol_id>, as
+    // reads see it: in a split store, with the judgment laid over it.
     let mut effects_written = 0usize;
-    let effects_prefix = format!("{}/effects", paths::ASD_ROOT);
-    if let Ok(serde_json::Value::Object(map)) = repo.get_tree(ref_name, &effects_prefix) {
+    {
         // Sort for deterministic disk order.
-        let sorted: BTreeMap<_, _> = map.into_iter().collect();
-        for (symbol_id, value) in sorted {
-            // Parse to validate shape; the EffectDecl carries symbol_id
-            // inside, so rehydration doesn't need the filename.
-            let decl: EffectDecl = serde_json::from_value(value)?;
+        let sorted: BTreeMap<_, _> = crate::effects::list_all_effect_decls(repo, ref_name)?
+            .into_iter()
+            .collect();
+        for (symbol_id, decl) in sorted {
+            // The EffectDecl carries symbol_id inside, so rehydration
+            // doesn't need the filename.
             let out = effects_dir.join(format!("{symbol_id}.json"));
             write_json_atomic(&out, &decl)?;
             effects_written += 1;
@@ -352,13 +353,12 @@ pub fn prune_sidecar(repo: &Repository, ref_name: &str, dir: &Path) -> Result<us
     let judgment = crate::layout::judgment_ref(repo, ref_name);
 
     // Build live key sets from ASG.
-    let live_symbol_ids: std::collections::HashSet<String> = {
-        let prefix = format!("{}/effects", paths::ASD_ROOT);
-        match repo.get_tree(ref_name, &prefix) {
-            Ok(serde_json::Value::Object(map)) => map.into_iter().map(|(k, _)| k).collect(),
-            _ => std::collections::HashSet::new(),
-        }
-    };
+    // Every symbol `sync_to_dir` exports an effects record for.
+    let live_symbol_ids: std::collections::HashSet<String> =
+        crate::effects::list_all_effect_decls(repo, ref_name)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
 
     let live_qnames: std::collections::HashSet<String> = {
         let prefix = format!("{}/index/by-qname", paths::ASD_ROOT);
@@ -655,6 +655,8 @@ pub fn hydrate_from_dir_with_cache(
             .ok()
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+        // The sidecar's records, for the judgment they carry (Plan W t-003).
+        let mut hydrated = serde_json::Map::new();
 
         for entry in fs::read_dir(&effects_dir)? {
             let entry = entry?;
@@ -683,6 +685,7 @@ pub fn hydrate_from_dir_with_cache(
                 }
             };
             let val = serde_json::to_value(&decl)?;
+            hydrated.insert(decl.symbol_id.clone(), val.clone());
             by_effects.insert(decl.symbol_id.clone(), val);
             effects_loaded += 1;
         }
@@ -700,6 +703,8 @@ pub fn hydrate_from_dir_with_cache(
             );
             repo.commit_speculation(spec, opts)
                 .map_err(|e| AsdError::Other(e.to_string()))?;
+            // Declarations and evidence in them are judgment.
+            crate::layout::fold_effect_records(repo, &hydrated, fts)?;
         }
     }
 

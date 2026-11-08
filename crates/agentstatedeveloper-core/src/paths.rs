@@ -58,18 +58,29 @@ pub fn service_manifest_path() -> String {
     format!("{}/meta/service-manifest", ASD_ROOT)
 }
 
-/// Per-edge runtime-confidence sidecar (t-013), keyed by from→to symbol id.
-/// Kept separate from the hot-path callees/callers lists.
-pub fn edge_evidence_path(from_symbol_id: &str, to_symbol_id: &str) -> String {
-    format!(
-        "{}/index/edge-evidence/{}/{}",
-        ASD_ROOT, from_symbol_id, to_symbol_id
-    )
+/// Per-edge runtime-confidence records (t-013), keyed by from→to symbol id.
+/// Only `asd trace` writes them, so they are judgment (Plan W t-003): on the
+/// judgment ref, under `edge-evidence/`. A store that isn't split keeps them
+/// at [`legacy_edge_evidence_root`]; [`crate::layout::edge_evidence_root`]
+/// says which.
+pub fn edge_evidence_root() -> String {
+    format!("{}/edge-evidence", ASD_ROOT)
 }
 
-/// Prefix holding all outgoing edge-evidence records for `from_symbol_id`.
-pub fn edge_evidence_from_prefix(from_symbol_id: &str) -> String {
-    format!("{}/index/edge-evidence/{}", ASD_ROOT, from_symbol_id)
+/// Where edge evidence lived before Plan W, under `index/`, and where older
+/// binaries still read it.
+pub fn legacy_edge_evidence_root() -> String {
+    format!("{}/index/edge-evidence", ASD_ROOT)
+}
+
+/// One edge's evidence record under `root`.
+pub fn edge_evidence_path(root: &str, from_symbol_id: &str, to_symbol_id: &str) -> String {
+    format!("{root}/{from_symbol_id}/{to_symbol_id}")
+}
+
+/// Every outgoing edge-evidence record for `from_symbol_id` under `root`.
+pub fn edge_evidence_from_prefix(root: &str, from_symbol_id: &str) -> String {
+    format!("{root}/{from_symbol_id}")
 }
 
 /// Root of the ledger tree: `<root>/<symbol_id>/<entry_id>`.
@@ -87,6 +98,18 @@ pub fn ledger_symbol_path(symbol_id: &str) -> String {
 
 pub fn effects_path(symbol_id: &str) -> String {
     format!("{}/effects/{}", ASD_ROOT, symbol_id)
+}
+
+/// The effects declared for a symbol by hand (Plan W t-003), on the judgment
+/// ref.
+pub fn effects_declared_path(symbol_id: &str) -> String {
+    format!("{}/effects-declared/{}", ASD_ROOT, symbol_id)
+}
+
+/// The runtime and test evidence about a symbol's effects (Plan W t-003), on
+/// the judgment ref.
+pub fn effect_evidence_path(symbol_id: &str) -> String {
+    format!("{}/evidence/{}", ASD_ROOT, symbol_id)
 }
 
 pub fn traces_path(symbol_id: &str, trace_id: &str) -> String {

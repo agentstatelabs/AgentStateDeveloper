@@ -1308,6 +1308,26 @@ impl SearchFtsDb {
         Ok(rows)
     }
 
+    /// A value from `asd_index_meta`, the store's small key-value table.
+    pub fn meta_get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM asd_index_meta WHERE key = ?1 LIMIT 1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// Set a value in `asd_index_meta`.
+    pub fn meta_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO asd_index_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Number of ledger rows cached for this (symbol_id, ref_name) pair.
     /// Returns 0 when the symbol hasn't been cached yet — triggers git fallback.
     pub fn ledger_entry_count_for(&self, symbol_id: &str, ref_name: &str) -> usize {

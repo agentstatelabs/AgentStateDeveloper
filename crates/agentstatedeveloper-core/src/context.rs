@@ -68,11 +68,12 @@ pub fn assemble_symbol_context(
     // t-013: per-edge runtime confidence (callee_id → (confidence, static_known))
     // for this symbol's outgoing edges, from the edge-evidence sidecar.
     let edge_ev: HashMap<String, (f64, bool)> = {
+        let (at, root) = crate::layout::edge_evidence_root(&engine.repo, &engine.ref_name);
         let tree = engine
             .repo
             .get_tree(
-                &engine.ref_name,
-                &crate::paths::edge_evidence_from_prefix(&symbol.symbol_id),
+                at,
+                &crate::paths::edge_evidence_from_prefix(&root, &symbol.symbol_id),
             )
             .unwrap_or(Value::Null);
         let mut m = HashMap::new();

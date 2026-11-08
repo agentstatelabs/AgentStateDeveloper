@@ -45,6 +45,16 @@ pub struct RecordKind {
     /// When a copy was last revised; `None` for a record that doesn't parse,
     /// which a fold leaves alone.
     pub revised_at: fn(&Value) -> Option<DateTime<Utc>>,
+    /// Whether two copies hold the same thing.
+    pub same: fn(&Value, &Value) -> bool,
+    /// Whether a three-way fold carries a deletion over. Off for a kind read
+    /// back from an older binary's records, where a record that seems to
+    /// have gone may only have been read differently.
+    pub deletes: bool,
+}
+
+fn equal(a: &Value, b: &Value) -> bool {
+    a == b
 }
 
 impl RecordKind {
@@ -71,12 +81,24 @@ fn rebind_revised_at(v: &Value) -> Option<DateTime<Utc>> {
         .map(|r| r.at)
 }
 
+/// The `at` of a record that carries one (declared effects, evidence).
+fn at_revised_at(v: &Value) -> Option<DateTime<Utc>> {
+    serde_json::from_value(v.get("at")?.clone()).ok()
+}
+
+fn edge_revised_at(v: &Value) -> Option<DateTime<Utc>> {
+    let ev = serde_json::from_value::<crate::edge_confidence::EdgeEvidence>(v.clone()).ok()?;
+    Some(ev.last_observed_at.unwrap_or(DateTime::<Utc>::UNIX_EPOCH))
+}
+
 pub const LEDGER: RecordKind = RecordKind {
     name: "ledger",
     dir: "ledger",
     two_level: true,
     moves: true,
     revised_at: ledger_revised_at,
+    same: equal,
+    deletes: true,
 };
 
 pub const FEEDBACK: RecordKind = RecordKind {
@@ -85,6 +107,8 @@ pub const FEEDBACK: RecordKind = RecordKind {
     two_level: true,
     moves: false,
     revised_at: feedback_revised_at,
+    same: equal,
+    deletes: true,
 };
 
 pub const REBINDS: RecordKind = RecordKind {
@@ -93,10 +117,54 @@ pub const REBINDS: RecordKind = RecordKind {
     two_level: false,
     moves: false,
     revised_at: rebind_revised_at,
+    same: equal,
+    deletes: true,
+};
+
+/// Effects declared by hand (Plan W t-003). Read back from an older
+/// binary's records by [`crate::effects::judgment_of`], so equal content
+/// with a different `at` is the same record, and a fold never deletes one.
+pub const EFFECTS_DECLARED: RecordKind = RecordKind {
+    name: "effects-declared",
+    dir: "effects-declared",
+    two_level: false,
+    moves: false,
+    revised_at: at_revised_at,
+    same: crate::effects::same_judgment,
+    deletes: false,
+};
+
+/// Runtime and test evidence about a symbol's effects (Plan W t-003).
+pub const EFFECT_EVIDENCE: RecordKind = RecordKind {
+    name: "evidence",
+    dir: "evidence",
+    two_level: false,
+    moves: false,
+    revised_at: at_revised_at,
+    same: crate::effects::same_judgment,
+    deletes: false,
+};
+
+/// Runtime confidence in call edges (t-013), from `asd trace`.
+pub const EDGE_EVIDENCE: RecordKind = RecordKind {
+    name: "edge-evidence",
+    dir: "edge-evidence",
+    two_level: true,
+    moves: false,
+    revised_at: edge_revised_at,
+    same: equal,
+    deletes: true,
 };
 
 /// Every kind of judgment record a fold merges.
-pub const KINDS: &[RecordKind] = &[LEDGER, FEEDBACK, REBINDS];
+pub const KINDS: &[RecordKind] = &[
+    LEDGER,
+    FEEDBACK,
+    REBINDS,
+    EFFECTS_DECLARED,
+    EFFECT_EVIDENCE,
+    EDGE_EVIDENCE,
+];
 
 /// One copy of a store's judgment: each kind's subtree, plus `ledger-idx`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -265,14 +333,30 @@ fn records(kind: &RecordKind, map: &Map<String, Value>) -> BTreeMap<String, Reco
     out
 }
 
+/// Whether two copies of a record (or its absence) are the same.
+fn same_record(kind: &RecordKind, a: Option<&Record>, b: Option<&Record>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.loc == b.loc && (kind.same)(&a.value, &b.value),
+        _ => false,
+    }
+}
+
 /// What survives of one record, given its base, target (ours) and source
 /// (theirs) copies. `None` keeps nothing.
 fn resolve<'a>(
+    kind: &RecordKind,
     base: Option<Option<&'a Record>>,
     ours: Option<&'a Record>,
     theirs: Option<&'a Record>,
 ) -> Option<&'a Record> {
-    let newer = |o: &'a Record, t: &'a Record| if t.at > o.at { t } else { o };
+    let newer = |o: &'a Record, t: &'a Record| {
+        if t.at > o.at && !(kind.same)(&o.value, &t.value) {
+            t
+        } else {
+            o
+        }
+    };
     match base {
         // Two-way: never delete, newer wins, a tie keeps ours.
         None => match (ours, theirs) {
@@ -281,10 +365,10 @@ fn resolve<'a>(
         },
         // Three-way.
         Some(b) => {
-            if theirs == b {
+            if same_record(kind, theirs, b) || (theirs.is_none() && !kind.deletes) {
                 ours
-            } else if ours == b {
-                theirs
+            } else if same_record(kind, ours, b) {
+                theirs.or(if kind.deletes { None } else { ours })
             } else {
                 match (ours, theirs) {
                     (Some(o), Some(t)) => Some(newer(o, t)),
@@ -296,8 +380,8 @@ fn resolve<'a>(
     }
 }
 
-/// Fold `source` into `target`, three-way against `base` when given. See the
-/// module docs.
+/// Fold `source` into `target`, three-way against `base` when given, for
+/// the kinds `source` holds a tree of. See the module docs.
 pub fn fold(
     target: &mut JudgmentTrees,
     source: &JudgmentTrees,
@@ -306,7 +390,8 @@ pub fn fold(
     let empty = Map::new();
     let mut counts = FoldCounts::default();
     let mut touched = Touched::default();
-    for kind in KINDS {
+    // Only the kinds the source was read for.
+    for kind in KINDS.iter().filter(|k| source.trees.contains_key(k.name)) {
         let ours = records(kind, target.get(kind).unwrap_or(&empty));
         let theirs = records(kind, source.get(kind).unwrap_or(&empty));
         let base_records = base.map(|b| records(kind, b.get(kind).unwrap_or(&empty)));
@@ -322,8 +407,8 @@ pub fn fold(
             let o = ours.get(key);
             let t = theirs.get(key);
             let b = base_records.as_ref().map(|b| b.get(key));
-            let kept = resolve(b, o, t);
-            if kept == o {
+            let kept = resolve(kind, b, o, t);
+            if kept == o || (kept.is_some() && same_record(kind, kept, o)) {
                 continue;
             }
             match (o, kept) {

@@ -1225,7 +1225,6 @@ async fn approve_entry(
     Json(body): Json<ApproveBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state.engine.lock().await;
-    let ref_name = engine.ref_name.clone();
     let result = match engine.ratify.as_ref() {
         Some(ratify) => ratify.approve_entry(
             &engine.repo,
@@ -1287,7 +1286,6 @@ async fn reject_entry(
     Json(body): Json<RejectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state.engine.lock().await;
-    let ref_name = engine.ref_name.clone();
     let result = match engine.ratify.as_ref() {
         Some(ratify) => ratify.reject_entry(
             &engine.repo,
@@ -1350,7 +1348,6 @@ async fn withdraw_entry(
     Json(body): Json<WithdrawBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state.engine.lock().await;
-    let ref_name = engine.ref_name.clone();
     let result = match engine.ratify.as_ref() {
         Some(ratify) => ratify.withdraw_entry(
             &engine.repo,

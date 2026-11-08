@@ -5,9 +5,12 @@ use crate::engine::Engine;
 use crate::error::{AsdError, Result};
 use crate::paths;
 use crate::schema::{
-    Effect, EffectDecl, Mismatch, Verification, VerificationSource, VerificationStatus,
+    Effect, EffectDecl, Mismatch, RuntimeEvidence, Verification, VerificationSource,
+    VerificationStatus,
 };
 use crate::search_fts::SearchFtsDb;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 pub trait EffectStore {
     fn get_effects(&self, ref_name: &str, symbol_id: &str) -> Result<Option<EffectDecl>>;
@@ -51,15 +54,29 @@ pub fn list_all_effect_decls(
     ref_name: &str,
 ) -> Result<Vec<(String, EffectDecl)>> {
     let prefix = format!("{}/effects", paths::ASD_ROOT);
-    let tree = match repo.get_tree(ref_name, &prefix) {
-        Ok(t) => t,
-        Err(_) => return Ok(Vec::new()),
-    };
     let mut out: Vec<(String, EffectDecl)> = Vec::new();
-    if let serde_json::Value::Object(map) = tree {
+    if let Ok(serde_json::Value::Object(map)) = repo.get_tree(ref_name, &prefix) {
         for (symbol_id, value) in map {
             if let Ok(decl) = serde_json::from_value::<EffectDecl>(value) {
                 out.push((symbol_id, decl));
+            }
+        }
+    }
+    // A split store lays its judgment over the local records, and has
+    // judgment for symbols this machine hasn't indexed.
+    let judgment_ref = crate::layout::judgment_ref(repo, ref_name);
+    if judgment_ref != ref_name {
+        let mut judgment = all_effect_judgment(repo, judgment_ref);
+        for (sid, decl) in out.iter_mut() {
+            if let Some(j) = judgment.remove(sid.as_str())
+                && let Some(merged) = overlay(sid, Some(decl.clone()), &j)
+            {
+                *decl = merged;
+            }
+        }
+        for (sid, j) in judgment {
+            if let Some(decl) = overlay(&sid, None, &j) {
+                out.push((sid, decl));
             }
         }
     }
@@ -210,9 +227,185 @@ fn static_mismatches(declared: &[Effect], inferred: &[Effect], file: &str) -> Ve
     mismatches
 }
 
+// ---------------------------------------------------------------------------
+// Judgment in an effects record (DESIGN.md Plan W t-003)
+// ---------------------------------------------------------------------------
+
+/// The effects declared for a symbol by hand (`effect_declare`): the
+/// judgment part of an effects record that says what the symbol does. On the
+/// judgment ref at `effects-declared/<symbol_id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclaredEffects {
+    pub symbol_id: String,
+    pub declared: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_policy: Option<String>,
+    /// When it was declared. `UNIX_EPOCH` for a declaration taken from a
+    /// record written before Plan W, which carries no time.
+    pub at: DateTime<Utc>,
+}
+
+/// Evidence about a symbol's effects no re-index can reproduce: runtime-trace
+/// counts, and a verification by a trace or a test. On the judgment ref at
+/// `evidence/<symbol_id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectEvidence {
+    pub symbol_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeEvidence>,
+    /// Only a runtime or test verification; a static one is the index's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
+    /// The latest observation or verification it holds.
+    pub at: DateTime<Utc>,
+}
+
+/// The judgment in one effects record.
+#[derive(Debug, Clone, Default)]
+pub struct EffectJudgment {
+    pub declared: Option<DeclaredEffects>,
+    pub evidence: Option<EffectEvidence>,
+}
+
+/// How an effects record's effects without an `adapter` stamp are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    /// Written by this build, which stamps every inferred effect: every
+    /// unstamped effect is a declaration.
+    Stamped,
+    /// Written by an older build, perhaps before inference was stamped
+    /// (1.4.1). An unstamped list whose last static check found nothing to
+    /// report is that check's own inference; any other is a declaration,
+    /// as [`merge_reindexed_effects`] reads it.
+    Legacy,
+}
+
+fn not_static(v: &Verification) -> bool {
+    !matches!(v.by, VerificationSource::StaticChecker)
+}
+
+/// The judgment in `decl`. See [`Provenance`] for which effects count as
+/// declared; `declared_at` stamps a declaration.
+pub fn judgment_of(
+    decl: &EffectDecl,
+    provenance: Provenance,
+    declared_at: DateTime<Utc>,
+) -> EffectJudgment {
+    let by_hand: Vec<Effect> = decl
+        .declared
+        .iter()
+        .filter(|e| e.adapter.is_none())
+        .cloned()
+        .collect();
+    let looks_inferred = provenance == Provenance::Legacy
+        && by_hand.len() == decl.declared.len()
+        && decl.verification.as_ref().is_some_and(|v| {
+            !not_static(v)
+                && v.mismatches.is_empty()
+                && matches!(
+                    v.status,
+                    VerificationStatus::Ok | VerificationStatus::Unverified
+                )
+        });
+    let declared = (!by_hand.is_empty() && !looks_inferred).then(|| DeclaredEffects {
+        symbol_id: decl.symbol_id.clone(),
+        declared: by_hand,
+        matched_policy: decl.matched_policy.clone(),
+        at: declared_at,
+    });
+
+    let verification = decl.verification.clone().filter(not_static);
+    let evidence = (decl.runtime.is_some() || verification.is_some()).then(|| {
+        let at = [
+            decl.runtime.as_ref().map(|r| r.last_observed_at),
+            verification.as_ref().map(|v| v.at),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        EffectEvidence {
+            symbol_id: decl.symbol_id.clone(),
+            runtime: decl.runtime.clone(),
+            verification,
+            confidence: decl.confidence,
+            at,
+        }
+    });
+    EffectJudgment { declared, evidence }
+}
+
+/// The record reads see: the local record (inference, the static check, and
+/// whatever this machine last wrote) with the judgment laid over it. A
+/// declaration stands in for inference, as [`merge_reindexed_effects`]
+/// keeps it; evidence replaces the record's runtime counts, confidence, and
+/// any verification that isn't a newer runtime or test one.
+pub fn overlay(
+    symbol_id: &str,
+    local: Option<EffectDecl>,
+    judgment: &EffectJudgment,
+) -> Option<EffectDecl> {
+    if local.is_none() && judgment.declared.is_none() && judgment.evidence.is_none() {
+        return None;
+    }
+    let mut decl = local.unwrap_or_else(|| EffectDecl {
+        symbol_id: symbol_id.to_string(),
+        declared: Vec::new(),
+        transitive: Vec::new(),
+        verification: None,
+        confidence: None,
+        runtime: None,
+        matched_policy: None,
+    });
+    if let Some(d) = &judgment.declared {
+        decl.declared = d.declared.clone();
+        decl.matched_policy = d.matched_policy.clone();
+    }
+    if let Some(ev) = &judgment.evidence {
+        decl.runtime = ev.runtime.clone();
+        decl.confidence = ev.confidence.or(decl.confidence);
+        if let Some(v) = &ev.verification {
+            let keep_local = decl
+                .verification
+                .as_ref()
+                .is_some_and(|l| not_static(l) && l.at > v.at);
+            if !keep_local {
+                decl.verification = Some(v.clone());
+            }
+        }
+    }
+    Some(decl)
+}
+
+/// Whether two judgment records hold the same thing, ignoring `at`.
+pub(crate) fn same_judgment(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let strip = |v: &serde_json::Value| {
+        let mut v = v.clone();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("at");
+        }
+        v
+    };
+    strip(a) == strip(b)
+}
+
+/// The judgment stored for `symbol_id` on `judgment_ref`.
+fn read_judgment(repo: &Repository, judgment_ref: &str, symbol_id: &str) -> EffectJudgment {
+    let read = |path: String| repo.get_json(judgment_ref, &path).ok();
+    EffectJudgment {
+        declared: read(paths::effects_declared_path(symbol_id))
+            .and_then(|v| serde_json::from_value(v).ok()),
+        evidence: read(paths::effect_evidence_path(symbol_id))
+            .and_then(|v| serde_json::from_value(v).ok()),
+    }
+}
+
 impl<'a> EffectStore for AsgEffectStore<'a> {
     fn get_effects(&self, ref_name: &str, symbol_id: &str) -> Result<Option<EffectDecl>> {
-        // Fast path: SQLite cache.
+        // Fast path: SQLite cache, which holds what reads see (the judgment
+        // laid over the local record).
         if let Some(fts) = self.fts {
             if fts.effects_cached_for(symbol_id, ref_name) {
                 if let Ok(opt) = fts.get_effects_for(symbol_id, ref_name) {
@@ -223,19 +416,32 @@ impl<'a> EffectStore for AsgEffectStore<'a> {
 
         // Authoritative git path + populate cache as side effect.
         let path = paths::effects_path(symbol_id);
-        let result = match self.repo.get_json(ref_name, &path) {
-            Ok(value) => Ok(Some(serde_json::from_value::<EffectDecl>(value)?)),
-            Err(agentstategraph::RepoError::Tree(_)) => Ok(None),
-            Err(e) => Err(AsdError::Repo(e)),
+        let local = match self.repo.get_json(ref_name, &path) {
+            Ok(value) => Some(serde_json::from_value::<EffectDecl>(value)?),
+            Err(agentstategraph::RepoError::Tree(_)) => None,
+            Err(e) => return Err(AsdError::Repo(e)),
         };
-        if let Ok(Some(ref decl)) = result {
+        let judgment_ref = crate::layout::judgment_ref(self.repo, ref_name);
+        let result = if judgment_ref == ref_name {
+            local
+        } else {
+            overlay(
+                symbol_id,
+                local,
+                &read_judgment(self.repo, judgment_ref, symbol_id),
+            )
+        };
+        if let Some(ref decl) = result {
             if let Some(fts) = self.fts {
                 let _ = fts.upsert_effects(symbol_id, ref_name, decl);
             }
         }
-        result
+        Ok(result)
     }
 
+    /// Writes the whole record to the local ref, as before (older binaries
+    /// read it there), and the judgment in it to the judgment ref when that
+    /// changed: a declaration, or runtime or test evidence.
     fn put_effects(
         &self,
         ref_name: &str,
@@ -252,12 +458,128 @@ impl<'a> EffectStore for AsgEffectStore<'a> {
             format!("declare effects for {}", symbol_id),
         );
         self.repo.set_json(ref_name, &path, &value, opts)?;
-        // Best-effort SQLite write-through.
+
+        let judgment_ref = crate::layout::judgment_ref(self.repo, ref_name);
+        if judgment_ref != ref_name {
+            let now = Utc::now();
+            let stored = read_judgment(self.repo, judgment_ref, symbol_id);
+            let mut fresh = judgment_of(decl, Provenance::Stamped, now);
+            // An unchanged declaration keeps the time it was made.
+            if let (Some(f), Some(s)) = (&mut fresh.declared, &stored.declared)
+                && same_judgment(&serde_json::to_value(&*f)?, &serde_json::to_value(s)?)
+            {
+                f.at = s.at;
+            }
+            let spec = self
+                .repo
+                .speculate(judgment_ref, Some("asd-effects-judgment".into()))?;
+            let staged = (|| -> Result<bool> {
+                let mut changed = false;
+                for (path, new, old) in [
+                    (
+                        paths::effects_declared_path(symbol_id),
+                        fresh
+                            .declared
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?,
+                        stored
+                            .declared
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?,
+                    ),
+                    (
+                        paths::effect_evidence_path(symbol_id),
+                        fresh
+                            .evidence
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?,
+                        stored
+                            .evidence
+                            .as_ref()
+                            .map(serde_json::to_value)
+                            .transpose()?,
+                    ),
+                ] {
+                    match (new, old) {
+                        (Some(n), Some(o)) if n == o => {}
+                        (Some(n), _) => {
+                            self.repo.spec_set_json(spec, &path, &n)?;
+                            changed = true;
+                        }
+                        (None, Some(_)) => {
+                            self.repo.spec_delete(spec, &path)?;
+                            changed = true;
+                        }
+                        (None, None) => {}
+                    }
+                }
+                Ok(changed)
+            })();
+            match staged {
+                Ok(true) => {
+                    self.repo.commit_speculation(
+                        spec,
+                        CommitOptions::new(
+                            agent_id,
+                            IntentCategory::Refine,
+                            format!("effects judgment for {symbol_id}"),
+                        ),
+                    )?;
+                }
+                Ok(false) => {
+                    let _ = self.repo.discard_speculation(spec);
+                }
+                Err(e) => {
+                    let _ = self.repo.discard_speculation(spec);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Best-effort SQLite write-through of what reads now see.
         if let Some(fts) = self.fts {
-            let _ = fts.upsert_effects(symbol_id, ref_name, decl);
+            let seen = if judgment_ref == ref_name {
+                Some(decl.clone())
+            } else {
+                overlay(
+                    symbol_id,
+                    Some(decl.clone()),
+                    &read_judgment(self.repo, judgment_ref, symbol_id),
+                )
+            };
+            if let Some(seen) = seen {
+                let _ = fts.upsert_effects(symbol_id, ref_name, &seen);
+            }
         }
         Ok(())
     }
+}
+
+/// Every symbol's judgment on `judgment_ref`, by symbol id.
+pub fn all_effect_judgment(
+    repo: &Repository,
+    judgment_ref: &str,
+) -> std::collections::HashMap<String, EffectJudgment> {
+    let mut out: std::collections::HashMap<String, EffectJudgment> = Default::default();
+    let tree = |dir: &str| match repo.get_tree(judgment_ref, &format!("{}/{dir}", paths::ASD_ROOT))
+    {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => Default::default(),
+    };
+    for (sid, v) in tree("effects-declared") {
+        if let Ok(d) = serde_json::from_value(v) {
+            out.entry(sid).or_default().declared = Some(d);
+        }
+    }
+    for (sid, v) in tree("evidence") {
+        if let Ok(e) = serde_json::from_value(v) {
+            out.entry(sid).or_default().evidence = Some(e);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -469,5 +791,103 @@ mod tests {
         let v = changed.verification.unwrap();
         assert_eq!(v.at, now);
         assert!(matches!(v.status, VerificationStatus::Unverified));
+    }
+
+    // ---- Plan W t-003: the judgment in a record ----------------------------
+
+    fn checked(status: VerificationStatus, mismatches: usize) -> Verification {
+        Verification {
+            by: VerificationSource::StaticChecker,
+            at: Utc::now(),
+            status,
+            mismatches: (0..mismatches)
+                .map(|_| Mismatch {
+                    kind: "declared_not_inferred".into(),
+                    effect: EffectCategory::IoNetOut,
+                    detected_in: None,
+                    note: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn this_build_reads_every_unstamped_effect_as_declared() {
+        let mut d = decl(vec![
+            inferred(EffectCategory::IoFsRead),
+            by_hand(EffectCategory::IoNetOut, "calls the API"),
+        ]);
+        d.verification = Some(checked(VerificationStatus::Ok, 0));
+        let j = judgment_of(&d, Provenance::Stamped, Utc::now());
+        let declared = j.declared.unwrap();
+        assert_eq!(
+            json(&declared.declared),
+            json(&[by_hand(EffectCategory::IoNetOut, "calls the API")])
+        );
+        assert!(j.evidence.is_none(), "a static check is the index's");
+    }
+
+    #[test]
+    fn an_older_record_whose_check_found_nothing_is_inference() {
+        let mut d = decl(vec![Effect::new(EffectCategory::IoFsRead)]);
+        d.verification = Some(checked(VerificationStatus::Ok, 0));
+        assert!(
+            judgment_of(&d, Provenance::Legacy, Utc::now())
+                .declared
+                .is_none()
+        );
+        // Mismatches mean the index disagreed with it: a declaration.
+        d.verification = Some(checked(VerificationStatus::Mismatch, 1));
+        assert!(
+            judgment_of(&d, Provenance::Legacy, Utc::now())
+                .declared
+                .is_some()
+        );
+        // Never checked: kept as declared, as a re-index would keep it.
+        d.verification = None;
+        assert!(
+            judgment_of(&d, Provenance::Legacy, Utc::now())
+                .declared
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn evidence_carries_runtime_counts_and_a_trace_verification() {
+        let mut d = decl(vec![inferred(EffectCategory::IoFsRead)]);
+        d.runtime = Some(RuntimeEvidence {
+            confirmations: 2,
+            contradictions: 1,
+            prior: 0.5,
+            last_trace_id: None,
+            last_observed_at: Utc::now(),
+        });
+        d.confidence = Some(0.6);
+        let j = judgment_of(&d, Provenance::Legacy, Utc::now());
+        let ev = j.evidence.unwrap();
+        assert_eq!(ev.runtime.unwrap().confirmations, 2);
+        assert_eq!(ev.confidence, Some(0.6));
+        assert!(j.declared.is_none());
+    }
+
+    #[test]
+    fn overlay_puts_a_declaration_in_place_of_inference() {
+        let local = decl(vec![inferred(EffectCategory::IoFsRead)]);
+        let j = EffectJudgment {
+            declared: Some(DeclaredEffects {
+                symbol_id: "sym".into(),
+                declared: vec![by_hand(EffectCategory::IoNetOut, "x")],
+                matched_policy: Some("p".into()),
+                at: Utc::now(),
+            }),
+            evidence: None,
+        };
+        let seen = overlay("sym", Some(local), &j).unwrap();
+        assert_eq!(
+            json(&seen.declared),
+            json(&[by_hand(EffectCategory::IoNetOut, "x")])
+        );
+        assert_eq!(seen.matched_policy.as_deref(), Some("p"));
+        assert!(overlay("sym", None, &EffectJudgment::default()).is_none());
     }
 }

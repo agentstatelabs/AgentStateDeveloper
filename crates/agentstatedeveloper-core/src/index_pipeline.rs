@@ -900,10 +900,22 @@ pub fn run_index(
         pass1.symbols = qname_tree.len();
 
         let now = Utc::now();
+        // Declarations and evidence are judgment (Plan W t-003): one made on
+        // another machine, or folded in, is laid over the stored record, so
+        // this run verifies inference against it as it would a local one.
+        let mut effect_judgment = if judgment == ref_name {
+            Default::default()
+        } else {
+            crate::effects::all_effect_judgment(repo, judgment)
+        };
         for (symbol_id, inferred, file) in run_effects {
-            let existing = effects_tree
+            let stored = effects_tree
                 .get(&symbol_id)
                 .and_then(|v| serde_json::from_value::<EffectDecl>(v.clone()).ok());
+            let existing = match effect_judgment.remove(&symbol_id) {
+                Some(j) => crate::effects::overlay(&symbol_id, stored, &j),
+                None => stored,
+            };
             let merged =
                 crate::effects::merge_reindexed_effects(existing, &symbol_id, inferred, &file, now);
             effects_tree.insert(

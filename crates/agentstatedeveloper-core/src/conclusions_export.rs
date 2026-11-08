@@ -92,7 +92,6 @@ pub fn gather_buckets(
 
 pub fn gather(engine: &Engine) -> std::io::Result<Gathered> {
     let index = AsgIndexStore::from_engine(engine);
-    let ref_name = engine.ref_name.clone();
 
     let mut buckets: BTreeMap<&'static str, Vec<ExportRecord>> = BTreeMap::new();
     for class in ConclusionClass::all() {
