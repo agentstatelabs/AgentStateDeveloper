@@ -6,10 +6,11 @@ restarting anything.
 
 ## File location
 
-- Default: `$XDG_CONFIG_HOME/asd/repos.toml`, falling back to
-  `~/.config/asd/repos.toml` on every platform (we don't follow the
-  platform-specific `dirs::config_dir()` on macOS — keep the path identical
-  across Linux and macOS so docs and shell snippets work everywhere).
+- Default: `$HOME/.config/asd/repos.toml` on every platform. We don't follow
+  the platform-specific `dirs::config_dir()` on macOS, so the path is the same
+  on Linux and macOS and docs and shell snippets work everywhere.
+  `XDG_CONFIG_HOME` is **not** read (earlier versions of this page said it
+  was); CTXone's auto-discovery reads the same fixed path.
 - Override via `ASD_REGISTRY` env var (absolute path to the TOML file).
 - Parent directory is created lazily on first write. A missing file is
   equivalent to an empty registry — readers MUST NOT error on absence.
@@ -26,6 +27,8 @@ repo = "myapp"            # name of the currently active repo, or omitted/empty
 [repos.myapp]
 path = "/Users/user/code/myapp/.asd-state.db"
 registered_at = "2026-05-12T23:44:00Z"
+store_id = "github.com/acme/myapp"
+remote = "git@github.com:acme/myapp.git"
 
 [repos.sdk]
 path = "/Users/user/code/sdk/.asd-state.db"
@@ -46,9 +49,18 @@ Field rules:
     canonicalizing against `$HOME`.
   - `registered_at` — optional RFC 3339 UTC timestamp. Informational only;
     consumers must not depend on it for ordering.
-- Unknown fields under `[repos.<name>]` or `[active]` are preserved on
-  read-modify-write so a newer client can add fields without older clients
-  stripping them.
+  - `store_id` — optional. The store's id (DESIGN.md Plan W t-001):
+    `ASD_REPO_ID` if set, else the normalized `origin` URL
+    (`github.com/acme/myapp`). Absent for a repo with neither. Every clone and worktree of a
+    repo has the same one, wherever it is, and its ASG namespace derives
+    from it, so it's also how a hub tells one repo's judgment from another's.
+    Written when `asd index` or `asd repo add` registers a repo.
+  - `remote` — optional. The `origin` URL the id came from, as git reports
+    it.
+- Unknown fields at the top level, under `[active]` or under
+  `[repos.<name>]` are preserved on read-modify-write, so a newer client can
+  add fields without older clients stripping them. (asd before the release
+  that added `store_id` dropped them on rewrite.)
 
 ### Name rules
 
@@ -118,7 +130,11 @@ pub struct Registry { /* opaque */ }
 pub struct RepoEntry {
     pub name: String,
     pub path: PathBuf,
-    pub registered_at: Option<OffsetDateTime>,
+    pub registered_at: Option<DateTime<Utc>>,
+    pub store_id: Option<String>,
+    pub remote: Option<String>,
+    /// Fields this build doesn't know, kept on rewrite.
+    pub extra: toml::Table,
 }
 
 impl Registry {
@@ -160,7 +176,9 @@ the CLI surfaces these as distinct exit codes.
 - **`asd` CLI** — reads/writes directly via `Registry::load` / `save`.
   Subcommands: `asd repo add|list|use|rm|prune|show`.
 - **Auto-registration on `asd index`** — a successful index best-effort adds
-  the repo under its directory name. To avoid polluting the shared registry
+  the repo under its directory name. A git worktree is never registered on
+  its own: it's the same repo as its main checkout, with the same
+  `store_id`. To avoid polluting the shared registry
   with throwaway databases, auto-registration is **skipped** when the db path
   is under a temp directory (`std::env::temp_dir()`, `/tmp`, `/var/folders`,
   and their `/private` forms), and when `ASD_NO_AUTO_REGISTER` is set — use

@@ -39,10 +39,11 @@ asd repo add orders-api ~/projects/orders-api/.asd-state.db
 asd repo list
 ```
 
-Each repo gets a distinct `repo_id` from its git root (override with
-`ASD_REPO_ID`). Distinct repos in distinct directories get distinct ids
-automatically — you only need `ASD_REPO_ID` if you index two repos from the
-same working directory.
+Each repo's `repo_id` is its store id: `ASD_REPO_ID` if set, else its
+normalized `origin` URL (`github.com/acme/orders-api`), else its directory's
+name. Every clone and worktree of a repo has the same id, on any machine, and
+the registry records it as `store_id` ([repo-registry.md](repo-registry.md)).
+You only need `ASD_REPO_ID` for a repo with no `origin`.
 
 Point at a different registry file with `ASD_REGISTRY=/path/to/repos.toml`
 (useful for a scratch/experimental federation set).
@@ -76,6 +77,19 @@ registered repos) and exposes federation to agents as MCP tools:
 
 These require the `asd` CLI on the hub's PATH. This is the Team-tier surface:
 one shared hub, the whole team's agents get cross-repo context.
+
+## Through a hub
+
+A repo connected to a hub (`asd remote add`, see
+[CONNECT_A_HUB.md](CONNECT_A_HUB.md)) publishes its contracts there too:
+every `asd push` (and so every commit, through the hook) writes the repo's
+endpoints to a small `contracts` ref beside its judgment, saying which
+branch, commit and index they came from. The hub holds no index, but it can
+match contracts across every repo that syncs to it from those manifests,
+with each consumer's invariants and hazards on its judgment ref in the same
+store. The library side is `contracts::published` and `federated_edges`;
+`asd repo edges` and `asd repo impact` still read the stores on this machine.
+Reading federation from the hub is DESIGN.md Plan R.
 
 ## Coverage & freshness notes
 
