@@ -196,6 +196,8 @@ fn push_and_pull_move_judgment_between_machines_through_the_hub() {
     append(&laptop, "e1", "sym_a");
     let pushed = ok(&asd(&laptop, &["push"]));
     assert_eq!(pushed["pushed"], true, "{pushed}");
+    // No endpoints indexed: no contract manifest to publish (Plan W t-009).
+    assert_eq!(pushed["contracts"]["outcome"], "none", "{pushed}");
 
     // The hub has the judgment in the repository's namespace, and no index.
     let ns = hub

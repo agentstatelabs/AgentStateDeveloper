@@ -2,7 +2,9 @@
 //! (DESIGN.md Plan W t-006).
 //!
 //! Only the `judgment` ref moves (ledger, feedback, rebinds, declared effects
-//! and evidence); the index never leaves the machine. Push is refused when
+//! and evidence); the index never leaves the machine. Push also publishes the
+//! repository's contract manifest, its endpoints, on the `contracts` ref
+//! (Plan W t-009), for cross-repo impact on the hub. Push is refused when
 //! the hub has moved since the last pull. Pull merges, and a record both
 //! sides changed takes the newer revision.
 //!
@@ -15,8 +17,10 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::Args;
 use serde::Serialize;
+use serde_json::json;
 
 use agentstatedeveloper_core::Engine;
+use agentstatedeveloper_core::contracts;
 use agentstatedeveloper_core::hub_sync::{self, choose_remote, remotes_at};
 use agentstategraph::sync::RemoteConfig;
 use agentstategraph_sync_http::HttpRemote;
@@ -139,8 +143,22 @@ pub fn run_push(cfg: &Config, args: PushArgs) -> Result<()> {
     let engine = Engine::open_sqlite(&cfg.db_path)?;
     let summary =
         hub_sync::push(&engine, &name, &remote).map_err(|e| with_hint(e, &name, &config))?;
+    // Plan W t-009: the contract manifest goes too, for cross-repo impact on
+    // the hub. The judgment is what matters; a manifest that didn't go is
+    // reported, not fatal.
+    let contracts = contracts::publish(&engine, &name, &remote, &cfg.agent_id);
+    let mut out = serde_json::to_value(&summary)?;
+    match contracts {
+        Ok(c) => out["contracts"] = serde_json::to_value(&c)?,
+        Err(e) => {
+            if !args.quiet {
+                eprintln!("asd push: the contract manifest wasn't published: {e}");
+            }
+            out["contracts_error"] = json!(e.to_string());
+        }
+    }
     if !args.quiet {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        println!("{}", serde_json::to_string_pretty(&out)?);
     }
     Ok(())
 }

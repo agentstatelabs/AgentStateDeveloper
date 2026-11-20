@@ -13,6 +13,7 @@ pub mod candidates;
 pub mod community;
 pub mod conclusions_export;
 pub mod context;
+pub mod contracts;
 pub mod cross_service;
 pub mod dataflow;
 pub mod doc_adapters;
