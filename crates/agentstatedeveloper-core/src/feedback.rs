@@ -215,13 +215,15 @@ impl<'a> AsgFeedbackStore<'a> {
     pub fn from_engine(engine: &'a Engine) -> Self {
         Self {
             repo: &engine.repo,
-            fts: engine.fts.as_ref(),
+            // The judgment caches only while they mirror the judgment ref.
+            fts: engine.judgment_cache(),
         }
     }
 }
 
 impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
     fn record(&self, ref_name: &str, entry: &FeedbackEntry, agent_id: &str) -> Result<()> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         // Git is always written first — it's the authoritative store.
         let path = paths::feedback_entry_path(&entry.symbol_id, &entry.entry_id);
         let value = serde_json::to_value(entry)?;
@@ -237,13 +239,14 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         self.repo.set_json(ref_name, &path, &value, opts)?;
         // Best-effort SQLite write-through; failures are non-fatal.
         if let Some(fts) = self.fts {
-            let _ = fts.upsert_feedback(entry);
+            let _ = fts.upsert_feedback_cache(entry, &crate::caches::key(self.repo, ref_name));
         }
         Ok(())
     }
 
     /// Hard-delete a verdict from BOTH stores. See the trait method.
     fn purge(&self, ref_name: &str, entry_id: &str) -> Result<Option<FeedbackEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         let Some(existing) = self
             .list_all(ref_name)?
             .into_iter()
@@ -269,18 +272,20 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         // it, which is the exact divergence this plan exists to prevent. Say
         // so loudly and name the recovery, rather than returning Ok.
         if let Some(fts) = self.fts {
-            fts.delete_feedback(entry_id).map_err(|e| {
-                AsdError::Other(format!(
-                    "purge: removed {entry_id} from the store but FAILED to clear the \
+            fts.delete_feedback_cache(entry_id, &crate::caches::key(self.repo, ref_name))
+                .map_err(|e| {
+                    AsdError::Other(format!(
+                        "purge: removed {entry_id} from the store but FAILED to clear the \
                      SQLite cache ({e}); `asd feedback list` will still show it. \
                      Run `asd index` to resync the cache."
-                ))
-            })?;
+                    ))
+                })?;
         }
         Ok(Some(existing))
     }
 
     fn list_for_symbol(&self, ref_name: &str, symbol_id: &str) -> Result<Vec<FeedbackEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         let prefix = paths::feedback_symbol_path(symbol_id);
         match self.repo.get_tree(ref_name, &prefix) {
             Ok(serde_json::Value::Object(map)) => {
@@ -296,10 +301,12 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
     }
 
     fn list_all(&self, ref_name: &str) -> Result<Vec<FeedbackEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
         // Fast path: SQLite cache — zero git tree walks when populated.
         if let Some(fts) = self.fts {
-            if fts.feedback_count() > 0 {
-                if let Ok(entries) = fts.list_all_feedback() {
+            let cache_key = crate::caches::key(self.repo, ref_name);
+            if fts.feedback_cache_count(&cache_key) > 0 {
+                if let Ok(entries) = fts.list_feedback_cache(&cache_key) {
                     return Ok(entries);
                 }
             }
@@ -326,7 +333,8 @@ impl<'a> FeedbackStore for AsgFeedbackStore<'a> {
         // Populate the SQLite cache for the next call — best effort.
         if !entries.is_empty() {
             if let Some(fts) = self.fts {
-                let _ = fts.sync_feedback_entries(&entries);
+                let _ =
+                    fts.replace_feedback_cache(&crate::caches::key(self.repo, ref_name), &entries);
             }
         }
 

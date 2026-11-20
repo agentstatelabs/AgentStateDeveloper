@@ -39,7 +39,9 @@ fn author(id: &str) -> Author {
 /// Every entry id in the ASG ledger tree, across all symbols.
 fn asg_entry_ids(engine: &Engine) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
-    if let Ok(Value::Object(by_symbol)) = engine.repo.get_json(&engine.ref_name, "/asd/v1/ledger") {
+    if let Ok(Value::Object(by_symbol)) =
+        engine.repo.get_json(&engine.judgment_ref, "/asd/v1/ledger")
+    {
         for bucket in by_symbol.values() {
             if let Value::Object(entries) = bucket {
                 ids.extend(entries.keys().cloned());

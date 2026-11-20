@@ -19,7 +19,7 @@ fn entry_commit(engine: &Engine, symbol_id: &str) -> agentstategraph_core::Commi
     let wanted = format!("ledger decision for {symbol_id}");
     engine
         .repo
-        .log(&engine.ref_name, 100)
+        .log(&engine.judgment_ref, 100)
         .expect("log")
         .into_iter()
         .find(|c| c.intent.description == wanted)

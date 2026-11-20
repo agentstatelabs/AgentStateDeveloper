@@ -185,7 +185,7 @@ fn conclusions_import_keeps_a_newer_in_place_update() {
         engine
             .repo
             .get_json(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 &format!("/asd/v1/ledger/{sym_id}/led_think_stable_id"),
             )
             .unwrap(),

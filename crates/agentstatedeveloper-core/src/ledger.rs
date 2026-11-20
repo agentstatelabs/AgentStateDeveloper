@@ -164,13 +164,16 @@ impl<'a> AsgLedgerStore<'a> {
     pub fn from_engine(engine: &'a Engine) -> Self {
         Self {
             repo: &engine.repo,
-            fts: engine.fts.as_ref(),
+            // The judgment caches only while they mirror the judgment ref.
+            fts: engine.judgment_cache(),
         }
     }
 }
 
 impl<'a> LedgerStore for AsgLedgerStore<'a> {
     fn append_entry(&self, ref_name: &str, entry: &LedgerEntry, agent_id: &str) -> Result<()> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
+        let cache_key = crate::caches::key(self.repo, ref_name);
         let path = paths::ledger_entry_path(&entry.symbol_id, &entry.entry_id);
         let value = serde_json::to_value(entry)?;
         let mut opts = CommitOptions::new(
@@ -203,7 +206,7 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
 
         // Best-effort SQLite write-through; failures are non-fatal.
         if let Some(fts) = self.fts {
-            let _ = fts.upsert_ledger_entry(entry, ref_name);
+            let _ = fts.upsert_ledger_entry(entry, &cache_key);
         }
         Ok(())
     }
@@ -213,10 +216,12 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
         ref_name: &str,
         symbol_id: &str,
     ) -> Result<Vec<LedgerEntry>> {
+        let ref_name = crate::layout::judgment_ref(self.repo, ref_name);
+        let cache_key = crate::caches::key(self.repo, ref_name);
         // Fast path: SQLite cache — zero git tree walks when populated.
         if let Some(fts) = self.fts {
-            if fts.ledger_entry_count_for(symbol_id, ref_name) > 0 {
-                if let Ok(entries) = fts.list_ledger_entries_for(symbol_id, ref_name) {
+            if fts.ledger_entry_count_for(symbol_id, &cache_key) > 0 {
+                if let Ok(entries) = fts.list_ledger_entries_for(symbol_id, &cache_key) {
                     return Ok(entries);
                 }
             }
@@ -247,7 +252,7 @@ impl<'a> LedgerStore for AsgLedgerStore<'a> {
         if !entries.is_empty() {
             if let Some(fts) = self.fts {
                 for entry in &entries {
-                    let _ = fts.upsert_ledger_entry(entry, ref_name);
+                    let _ = fts.upsert_ledger_entry(entry, &cache_key);
                 }
             }
         }
@@ -303,14 +308,36 @@ pub(crate) fn tag_orphaned_entries(
 ) -> Result<OrphanTags> {
     use chrono::Utc;
 
+    // The index is on the local ref; the ledger it tags is judgment.
+    let index_ref = ref_name;
+    let ref_name = crate::layout::judgment_ref(repo, ref_name);
     let (spec, fork) = crate::subtree::speculate_at_head(repo, ref_name, "asd-tag-orphans")?;
+    let index_at = if ref_name == index_ref {
+        fork.clone()
+    } else {
+        index_ref.to_string()
+    };
     let staged = (|| -> Result<OrphanTags> {
         // Every symbol_id currently in the index.
-        let indexed: HashSet<String> =
-            crate::subtree::read_seed(repo, &fork, &format!("{}/index/by-qname", paths::ASD_ROOT))?
-                .values()
-                .filter_map(|v| v.get("symbol_id")?.as_str().map(|s| s.to_string()))
-                .collect();
+        let by_qname = crate::subtree::read_seed(
+            repo,
+            &index_at,
+            &format!("{}/index/by-qname", paths::ASD_ROOT),
+        )?;
+        let mut indexed: HashSet<String> = by_qname
+            .values()
+            .filter_map(|v| v.get("symbol_id")?.as_str().map(|s| s.to_string()))
+            .collect();
+        // An id another machine filed judgment under, for a symbol this
+        // index holds by the same qname, isn't orphaned (Plan W t-004).
+        if ref_name != index_ref {
+            indexed.extend(
+                crate::judged::read_table(repo, &fork)
+                    .into_values()
+                    .filter(|j| by_qname.contains_key(&j.qname))
+                    .map(|j| j.symbol_id),
+            );
+        }
         let mut ledger = crate::subtree::read_seed(repo, &fork, &paths::ledger_root())?;
 
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");

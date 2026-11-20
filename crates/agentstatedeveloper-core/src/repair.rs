@@ -89,8 +89,10 @@ pub fn scan_asg(repo: &Repository, ref_name: &str) -> Result<Vec<RepairIssue>> {
     check_effects(repo, ref_name, &live_symbol_ids, &mut issues);
     check_callee_refs(repo, ref_name, &live_symbol_ids, &mut issues);
     check_caller_refs(repo, ref_name, &live_symbol_ids, &mut issues);
-    check_ledger(repo, ref_name, &live_symbol_ids, &mut issues);
-    check_ledger_duplicates(repo, ref_name, &live_symbol_ids, &mut issues);
+    // The ledger is judgment: on its own ref in a split store.
+    let judgment = crate::layout::judgment_ref(repo, ref_name);
+    check_ledger(repo, judgment, &live_symbol_ids, &mut issues);
+    check_ledger_duplicates(repo, judgment, &live_symbol_ids, &mut issues);
     check_scratch(repo, ref_name, &live_symbol_ids, &mut issues);
 
     Ok(issues)
@@ -136,12 +138,29 @@ pub fn repair_asg_with_cache(
         });
     }
 
-    // Every fix lands in one commit. A commit per dropped effect or rewritten
-    // edge list stored a fresh copy of the enclosing map each time — on a
-    // store with 54,685 orphaned effects, roughly 100 GB. The
-    // subtrees are cleaned in memory on top of the state the speculation
-    // forked from and written once each.
+    // Every fix lands in one commit per ref: the index fixes on the local
+    // ref, the ledger's on the judgment ref (one commit when the store isn't
+    // split). A commit per dropped effect or rewritten edge list stored a
+    // fresh copy of the enclosing map each time — on a store with 54,685
+    // orphaned effects, roughly 100 GB. The subtrees are cleaned in memory on
+    // top of the state the speculation forked from and written once each.
+    let judgment = crate::layout::judgment_ref(repo, ref_name);
     let (spec, fork) = crate::subtree::speculate_at_head(repo, ref_name, "asd-repair")?;
+    let (jspec, jfork) = if judgment == ref_name {
+        (spec, fork.clone())
+    } else {
+        match crate::subtree::speculate_at_head(repo, judgment, "asd-repair-ledger") {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = repo.discard_speculation(spec);
+                return Err(e);
+            }
+        }
+    };
+    let split = jspec != spec;
+    let discard = |s: agentstategraph::SpecHandle| {
+        let _ = repo.discard_speculation(s);
+    };
     let staged = (|| -> Result<(usize, usize, usize, LedgerCleanup)> {
         let live = build_live_symbol_ids(repo, &fork);
 
@@ -163,39 +182,77 @@ pub fn repair_asg_with_cache(
 
         // Fix 4: an entry filed under several symbols keeps one copy; a
         // symbol node with no entries left goes.
-        let ledger = stage_ledger_cleanup(repo, spec, &fork, &live)?;
+        let ledger = stage_ledger_cleanup(repo, jspec, &jfork, &live)?;
         Ok((effects_dropped, callees, callers, ledger))
     })();
     let fixes_applied = match staged {
-        Ok((0, 0, 0, ledger)) if ledger.kept.is_empty() && ledger.empty_nodes == 0 => {
-            let _ = repo.discard_speculation(spec);
-            0
-        }
         Ok((effects, callees, callers, ledger)) => {
             let LedgerCleanup { kept, empty_nodes } = ledger;
-            let opts = CommitOptions::new(
-                agent_id,
-                IntentCategory::Refine,
-                format!(
-                    "repair: drop {effects} orphaned effect(s), {callees} orphaned callee ref(s), \
-                     {callers} orphaned caller ref(s), {} duplicated ledger entr{}, \
-                     {empty_nodes} empty ledger node(s)",
-                    kept.len(),
-                    if kept.len() == 1 { "y" } else { "ies" }
-                ),
-            );
-            repo.commit_speculation(spec, opts)
-                .map_err(|e| crate::error::AsdError::Other(e.to_string()))?;
+            let index_fixes = effects + callees + callers;
+            let ledger_fixes = kept.len() + empty_nodes;
+            let entries = |n: usize| if n == 1 { "y" } else { "ies" };
+            let commit = |s: agentstategraph::SpecHandle, message: String| {
+                repo.commit_speculation(
+                    s,
+                    CommitOptions::new(agent_id, IntentCategory::Refine, message),
+                )
+                .map_err(|e| crate::error::AsdError::Other(e.to_string()))
+            };
+            if !split {
+                if index_fixes + ledger_fixes == 0 {
+                    discard(spec);
+                } else {
+                    commit(
+                        spec,
+                        format!(
+                            "repair: drop {effects} orphaned effect(s), {callees} orphaned callee \
+                             ref(s), {callers} orphaned caller ref(s), {} duplicated ledger \
+                             entr{}, {empty_nodes} empty ledger node(s)",
+                            kept.len(),
+                            entries(kept.len())
+                        ),
+                    )?;
+                }
+            } else {
+                if index_fixes == 0 {
+                    discard(spec);
+                } else if let Err(e) = commit(
+                    spec,
+                    format!(
+                        "repair: drop {effects} orphaned effect(s), {callees} orphaned callee \
+                         ref(s), {callers} orphaned caller ref(s)"
+                    ),
+                ) {
+                    discard(jspec);
+                    return Err(e);
+                }
+                if ledger_fixes == 0 {
+                    discard(jspec);
+                } else {
+                    commit(
+                        jspec,
+                        format!(
+                            "repair: drop {} duplicated ledger entr{}, {empty_nodes} empty \
+                             ledger node(s)",
+                            kept.len(),
+                            entries(kept.len())
+                        ),
+                    )?;
+                }
+            }
             if let Some(fts) = fts {
                 for entry in &kept {
-                    fts.upsert_ledger_entry(entry, ref_name)
+                    fts.upsert_ledger_entry(entry, &crate::caches::key(repo, judgment))
                         .map_err(|e| crate::error::AsdError::Other(format!("ledger cache: {e}")))?;
                 }
             }
-            effects + callees + callers + kept.len() + empty_nodes
+            index_fixes + ledger_fixes
         }
         Err(e) => {
-            let _ = repo.discard_speculation(spec);
+            discard(spec);
+            if split {
+                discard(jspec);
+            }
             return Err(e);
         }
     };

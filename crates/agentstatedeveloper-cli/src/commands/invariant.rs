@@ -125,7 +125,7 @@ fn list(cfg: &Config, args: ListArgs) -> Result<()> {
             .collect()
     } else {
         // Walk all ledger entries via raw tree (same approach as `asd list ledger`).
-        let tree = match engine.repo.get_tree(&engine.ref_name, "/asd/v1/ledger") {
+        let tree = match engine.repo.get_tree(&engine.judgment_ref, "/asd/v1/ledger") {
             Ok(v) => v,
             _ => serde_json::Value::Null,
         };

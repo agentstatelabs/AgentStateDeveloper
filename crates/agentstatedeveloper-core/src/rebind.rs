@@ -67,6 +67,7 @@ pub fn rebind_ledger(
         return Ok(Vec::new());
     }
 
+    let ref_name = crate::layout::judgment_ref(repo, ref_name);
     let (spec, fork) = crate::subtree::speculate_at_head(repo, ref_name, "asd-rebind")?;
     let staged = (|| -> Result<(Vec<RebindOutcome>, Vec<LedgerEntry>)> {
         let rebinds_root = format!("{}/rebinds", paths::ASD_ROOT);
@@ -171,7 +172,7 @@ pub fn rebind_ledger(
     // showing the entry there.
     if let Some(fts) = fts {
         for entry in &moved {
-            fts.upsert_ledger_entry(entry, ref_name)
+            fts.upsert_ledger_entry(entry, &crate::caches::key(repo, ref_name))
                 .map_err(|e| AsdError::Other(format!("ledger cache: {e}")))?;
         }
     }

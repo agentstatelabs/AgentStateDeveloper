@@ -2826,6 +2826,31 @@ two stores.
 | t-009 | **Published contract manifest for Plan R.** A small, latest-only ref (or snapshot) holding the repo's endpoints and service manifest (~60 KB on ASD's own store). The hub reads it for cross-repo impact without the full index. Update Plan R to read manifests from the hub, and drop its "hosted SaaS out of scope" line, since a hosted hub is now planned. | 3 |
 | t-010 | **Docs.** Correct the storage layout table (scratch lives in the ASG tree, not `.asd/scratch/`; add feedback and the two refs). Update `docs/FEDERATION.md` and `docs/repo-registry.md` (XDG support is claimed but not implemented; unknown fields; `store_id`). Add a "connect a hub" guide. | 3 |
 
+### Decisions made building wave 1 (2026-11-07)
+
+- **The local ref keeps the name `main`.** ASG creates `main` on every
+  `init` and refuses to delete it, and older `asd` binaries read and write
+  everything there. A ref named `local` would leave an empty `main` beside
+  it, which an older binary would open, re-index into, and export as an
+  empty conclusions sidecar. `main` is marked local-only
+  (`/_meta/local_only`), which is what ASG Plan G's push guard reads.
+- **`ledger-idx` lives on the judgment ref, beside the ledger.** It is
+  derivable from the ledger, but every write that files or moves an entry
+  (append, rebind, hydrate, repair, an index run's moves) writes both in one
+  commit, and `RatifyOps` implementations look entries up through it on
+  the ref they're handed. Splitting them would make each of those two
+  commits on two refs. A fold rebuilds it from the merged ledger, and it is
+  small: one symbol id per entry.
+- **Callers keep naming `main`.** The ledger, feedback and rebind stores
+  route to the judgment ref themselves (`layout::judgment_ref`), so the
+  ~1,100 places that pass `engine.ref_name` didn't change. Code that reads
+  judgment paths directly uses `Engine::judgment_ref`.
+- **Older binaries are kept in step, not locked out.** asd 1.4.x can't be
+  told about the new layout, and git hooks keep running it until it's
+  upgraded. Its namespace (the directory's) keeps a copy of the judgment
+  that every open and every engine shutdown reconciles three-way with
+  `judgment`; see `layout.rs`.
+
 ### Acceptance
 
 - Two clones of one repo in differently named directories, and a worktree of

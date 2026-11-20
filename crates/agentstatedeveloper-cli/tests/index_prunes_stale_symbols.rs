@@ -92,7 +92,7 @@ fn cache_effects(engine: &Engine, db: &Path, symbol_id: &str) {
 fn cached_ledger_symbol(db: &Path, entry_id: &str) -> String {
     let c = rusqlite::Connection::open(db).unwrap();
     c.query_row(
-        "SELECT symbol_id FROM asd_ledger_cache WHERE entry_id = ?1",
+        "SELECT symbol_id FROM asd_ledger_cache WHERE entry_id = ?1 AND ref_name LIKE '%:judgment'",
         [entry_id],
         |r| r.get(0),
     )
@@ -218,7 +218,7 @@ fn a_line_shift_carries_ledger_entries_to_the_moved_symbol() {
         engine
             .repo
             .get_json(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 &format!("/asd/v1/ledger-idx/{}", entry.entry_id)
             )
             .unwrap(),

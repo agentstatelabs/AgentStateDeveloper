@@ -419,7 +419,8 @@ pub struct CommitQuery {
 /// comment called it "already-garbage that a sweep would drop", and on this
 /// very store that was wrong in both directions:
 ///
-/// - The walk starts at ONE ref head. This store holds two namespaces
+/// - The walk starts at the local ref's head, and the judgment ref's in a
+///   split store (Plan W). This store holds two namespaces
 ///   (`default/main` and `AgentStateDeveloper/main`) whose histories are
 ///   disjoint, so 1,628 commits the walk never reaches are the `default`
 ///   namespace's own live history, not garbage. GC agrees: `gc_default_roots`
@@ -462,8 +463,31 @@ pub async fn list_commits(
         .repo
         .log_dag(&ref_name, scan)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let capped = walk.truncated;
-    let commits = &walk.commits[..];
+    let mut capped = walk.truncated;
+    let mut all = walk.commits;
+    // A split store (Plan W) keeps judgment on a ref of its own: its commits
+    // are the store's live history too.
+    if engine.judgment_ref != ref_name {
+        let judgment = engine
+            .repo
+            .log_dag(&engine.judgment_ref, scan)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        capped |= judgment.truncated;
+        let seen: HashSet<_> = all.iter().map(|c| c.id).collect();
+        all.extend(
+            judgment
+                .commits
+                .into_iter()
+                .filter(|c| !seen.contains(&c.id)),
+        );
+        all.sort_by_key(|c| std::cmp::Reverse(c.timestamp));
+        // The scan window covers both refs together: the newest `scan`.
+        if all.len() > scan {
+            all.truncate(scan);
+            capped = true;
+        }
+    }
+    let commits = &all[..];
     let scanned = commits.len();
 
     // The rollup's own total. Larger than `scanned` ⇒ commits exist in the
@@ -747,10 +771,23 @@ pub async fn index_health(State(state): State<AppState>) -> Result<Json<Value>, 
     let fts = SearchFtsDb::open(&state.db_path).ok();
     let fts_symbols = fts.as_ref().map(|f| f.symbol_count()).unwrap_or(0);
     let fts_rows = fts.as_ref().map(|f| f.fts_symbol_row_count()).unwrap_or(0);
-    let feedback_entries = fts.as_ref().map(|f| f.feedback_count()).unwrap_or(0);
+    let feedback_entries = fts
+        .as_ref()
+        .map(|f| {
+            f.feedback_cache_count(&agentstatedeveloper_core::caches::key(
+                &engine.repo,
+                &engine.judgment_ref,
+            ))
+        })
+        .unwrap_or(0);
     let annotated = fts
         .as_ref()
-        .map(|f| f.annotated_symbol_count(&ref_name))
+        .map(|f| {
+            f.annotated_symbol_count(&agentstatedeveloper_core::caches::key(
+                &engine.repo,
+                &engine.judgment_ref,
+            ))
+        })
         .unwrap_or(0);
     let indexed_at = fts.as_ref().and_then(|f| f.last_indexed_at());
 

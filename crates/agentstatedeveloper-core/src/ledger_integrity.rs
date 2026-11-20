@@ -90,6 +90,7 @@ impl LedgerCounts {
 /// status` calls this, so it has to stay cheap on a store with tens of
 /// thousands of entries.
 pub fn asg_ledger_entry_ids(repo: &Repository, ref_name: &str) -> BTreeSet<String> {
+    let ref_name = crate::layout::judgment_ref(repo, ref_name);
     let mut ids = BTreeSet::new();
     // A store with no ledger yet has no `/asd/v1/ledger` path at all.
     if let Ok(Value::Object(by_symbol)) = repo.get_json_capped(ref_name, &paths::ledger_root(), 1) {
@@ -140,12 +141,13 @@ pub fn ledger_counts(
     fts: Option<&SearchFtsDb>,
     sidecar_root: Option<&Path>,
 ) -> Result<LedgerCounts> {
+    let ref_name = crate::layout::judgment_ref(repo, ref_name);
     let asg = asg_ledger_entry_ids(repo, ref_name);
 
     let (cache, missing_from_asg) = match fts {
         Some(fts) => {
             let ids = fts
-                .ledger_cache_entry_ids(ref_name)
+                .ledger_cache_entry_ids(&crate::caches::key(repo, ref_name))
                 .map_err(|e| AsdError::Other(format!("read ledger cache: {e}")))?;
             let missing = ids.iter().filter(|id| !asg.contains(*id)).count();
             (Some(ids.len()), missing)
@@ -195,9 +197,9 @@ pub fn missing_ledger_entries(
     let Some(fts) = engine.fts.as_ref() else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let asg = asg_ledger_entry_ids(&engine.repo, &engine.ref_name);
+    let asg = asg_ledger_entry_ids(&engine.repo, &engine.judgment_ref);
     let (entries, unparseable) = fts
-        .all_ledger_entries(&engine.ref_name)
+        .all_ledger_entries(&crate::caches::key(&engine.repo, &engine.judgment_ref))
         .map_err(|e| AsdError::Other(format!("read ledger cache: {e}")))?;
     Ok((
         entries
@@ -236,7 +238,7 @@ pub fn restore_missing_ledger_entries(
     // exactly the restored entries and keeps anything written meanwhile.
     let repo = &engine.repo;
     let (spec, fork) =
-        crate::subtree::speculate_at_head(repo, &engine.ref_name, "asd-repair-ledger")?;
+        crate::subtree::speculate_at_head(repo, &engine.judgment_ref, "asd-repair-ledger")?;
     let staged = (|| -> Result<()> {
         let mut ledger = crate::subtree::read_seed(repo, &fork, &paths::ledger_root())?;
         let mut index = crate::subtree::read_seed(repo, &fork, &paths::ledger_index_root())?;

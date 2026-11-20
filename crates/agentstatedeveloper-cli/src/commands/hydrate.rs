@@ -188,7 +188,7 @@ fn verify_hydration(
 }
 
 fn count_ledger_entries(engine: &Engine) -> (usize, usize) {
-    let tree = match engine.repo.get_tree(&engine.ref_name, "/asd/v1/ledger") {
+    let tree = match engine.repo.get_tree(&engine.judgment_ref, "/asd/v1/ledger") {
         Ok(v) => v,
         _ => return (0, 0),
     };

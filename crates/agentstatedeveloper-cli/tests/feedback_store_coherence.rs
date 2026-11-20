@@ -56,17 +56,22 @@ impl Fixture {
     fn assert_cache_warm(&self) {
         let fts = SearchFtsDb::open(&self.db).expect("open fts");
         assert!(
-            fts.feedback_count() > 0,
+            fts.feedback_cache_count(&self.cache_key()) > 0,
             "SQLite cache is cold — list_all would bypass it and these tests \
              would be checking the git tree twice"
         );
+    }
+
+    /// The key this store's feedback is cached under (Plan W t-005).
+    fn cache_key(&self) -> String {
+        agentstatedeveloper_core::caches::key(&self.engine.repo, &self.engine.judgment_ref)
     }
 
     /// Read path 1: the SQLite cache, directly and only.
     fn via_cache(&self) -> Vec<FeedbackEntry> {
         SearchFtsDb::open(&self.db)
             .expect("open fts")
-            .list_all_feedback()
+            .list_feedback_cache(&self.cache_key())
             .expect("cache read")
     }
 
@@ -224,7 +229,7 @@ fn a_cold_cache_and_a_warm_one_report_the_same_thing() {
     // Empty the cache so `list_all` must fall back to the tree.
     rusqlite::Connection::open(&f.db)
         .expect("open db")
-        .execute("DELETE FROM asd_feedback", [])
+        .execute("DELETE FROM asd_feedback_cache", [])
         .expect("clear cache");
     let cold = store.list_all(&f.engine.ref_name).unwrap();
 
@@ -320,7 +325,7 @@ fn purging_the_last_entry_for_a_symbol_leaves_nothing_behind() {
     // the entry from an orphaned node.
     rusqlite::Connection::open(&f.db)
         .expect("open db")
-        .execute("DELETE FROM asd_feedback", [])
+        .execute("DELETE FROM asd_feedback_cache", [])
         .expect("clear cache");
     assert!(
         store.list_all(&f.engine.ref_name).unwrap().is_empty(),

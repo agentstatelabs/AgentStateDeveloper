@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentstategraph::Repository;
-use agentstategraph_core::Namespace;
 use agentstategraph_storage::{DEFAULT_GC_GRACE, SqliteStorage};
 
 use crate::audit::{AuditEvent, AuditSink, NullSink, emit_audit, event_types};
 use crate::error::{AsdError, Result};
 use crate::index::{AsgIndexStore, IndexStore};
+use crate::layout::{JUDGMENT_REF, LOCAL_REF, LayoutReport};
 use crate::ledger::{AsgLedgerStore, LedgerStore, RatifyOps};
 use crate::policy::{
     Decision, PermissivePolicyGate, PolicyGate, PolicyStoreGate, Situation, actions,
@@ -17,6 +17,7 @@ use crate::policy::{
 use crate::schema::{LedgerEntry, Symbol};
 use crate::search_fts::SearchFtsDb;
 use crate::sidecar::hydrate_from_dir_with_cache;
+use crate::store_id::StoreIdentity;
 use serde_json::json;
 
 /// The top-level ASD engine. Owns an ASG repository, a policy gate, an
@@ -33,7 +34,14 @@ pub struct Engine {
     pub repo: Repository,
     pub policy: Arc<dyn PolicyGate>,
     pub audit: Arc<dyn AuditSink>,
+    /// The local ref (`main`): the index, scratch, and everything else
+    /// regenerable. Callers name it for judgment too; the judgment stores
+    /// route to [`judgment_ref`](Self::judgment_ref) themselves
+    /// ([`crate::layout::judgment_ref`]).
     pub ref_name: String,
+    /// The ref judgment lives on (Plan W t-002): `judgment` in a split store,
+    /// `main` in one that isn't split.
+    pub judgment_ref: String,
     /// Commercial ratify operations (Team tier). `None` in the OSS binary —
     /// ledger approve/reject/withdraw return a commercial-feature error.
     /// Set by `asd-pro` at startup via [`Engine::set_ratify_ops`].
@@ -46,75 +54,18 @@ pub struct Engine {
     /// `open_sqlite` and shared (by borrow) across all stores for the
     /// lifetime of the command — eliminates per-call `Connection::open`.
     pub fts: Option<SearchFtsDb>,
+    /// Who the store is (Plan W t-001): its id, and the namespace derived
+    /// from it. `None` for in-memory engines.
+    pub identity: Option<StoreIdentity>,
+    /// Opened with [`open_read_only`](Self::open_read_only): nothing was
+    /// brought into place, and nothing is synced when it goes away.
+    pub read_only: bool,
+    /// Whether the judgment caches in `fts` mirror the judgment ref, so the
+    /// judgment stores may read them ([`judgment_cache`](Self::judgment_cache)).
+    judgment_caches_current: bool,
 }
 
 impl Engine {
-    /// Derive the ASG namespace from the project directory that owns the
-    /// database. Relative database paths are resolved from the caller's
-    /// working directory so the default `./.asd-state.db` maps to the current
-    /// project directory name.
-    fn namespace_for_db(db_path: &Path) -> Result<Namespace> {
-        let absolute_db_path = if db_path.is_absolute() {
-            db_path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| AsdError::Other(format!("resolve current directory: {e}")))?
-                .join(db_path)
-        };
-        let project_dir = absolute_db_path.parent().ok_or_else(|| {
-            AsdError::Other(format!(
-                "ASD database path has no project directory: {}",
-                db_path.display()
-            ))
-        })?;
-        let project_name = project_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                AsdError::Other(format!(
-                    "ASD project directory is not a valid UTF-8 name: {}",
-                    project_dir.display()
-                ))
-            })?;
-        Namespace::new(Self::sanitize_namespace(project_name)).map_err(|e| {
-            AsdError::Other(format!(
-                "ASD project directory cannot be used as an ASG namespace ({project_name:?}): {e}"
-            ))
-        })
-    }
-
-    /// Map an arbitrary project-directory name onto a valid ASG namespace.
-    ///
-    /// ASG namespaces accept only `[A-Za-z0-9_-]` (max 64 chars); the engine
-    /// began rejecting anything else in v0.9.10. Directory names in the wild
-    /// contain dots, spaces, and other characters (a tempdir like `.tmpAbc`,
-    /// or `my project`), so replace every out-of-charset character with `_`,
-    /// cap the length, and fall back to a placeholder if nothing survives.
-    /// Names already in the valid charset pass through unchanged, so existing
-    /// projects keep their namespace and no data moves.
-    fn sanitize_namespace(name: &str) -> String {
-        const MAX: usize = 64; // agentstategraph_core::MAX_NAMESPACE_LEN
-        let mut out: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        // Sanitized chars are all single-byte ASCII, so truncating by bytes is
-        // safe on char boundaries.
-        if out.len() > MAX {
-            out.truncate(MAX);
-        }
-        if out.is_empty() {
-            out.push_str("project");
-        }
-        out
-    }
-
     /// Open (or create) an ASD engine backed by a SQLite file.
     ///
     /// If the repository has no symbols and a `.asd/v1/` sidecar exists next
@@ -133,21 +84,49 @@ impl Engine {
         let storage = SqliteStorage::open(db_path)
             .map_err(|e| AsdError::Other(e.to_string()))?
             .with_gc_grace(gc_grace);
-        let namespace = Self::namespace_for_db(db_path)?;
-        let repo = Repository::new(Box::new(storage)).with_namespace(namespace);
+        let identity = StoreIdentity::for_db(db_path)?;
+        let repo = Repository::new(Box::new(storage)).with_namespace(identity.namespace.clone());
+        let mut layout = LayoutReport::default();
+        layout.rehomed_from = crate::layout::rehome(&repo, &identity)?;
         repo.init()?;
 
         // Open FTS connection once — reused by all stores for this engine's lifetime.
         let fts = SearchFtsDb::open(db_path).ok();
 
+        // Split judgment onto its own ref, fold in other namespaces, and keep
+        // the namespace older binaries use in step (Plan W). Anything that
+        // fails here is reported and retried on the next open.
+        crate::layout::settle_after_init(&repo, &identity, fts.as_ref(), &mut layout);
+        for notice in layout.notices(Some(&identity)) {
+            eprintln!("{notice}");
+        }
+        let judgment_ref = crate::layout::judgment_ref(&repo, LOCAL_REF).to_string();
+        // Plan W t-005: the judgment caches catch up with whatever changed
+        // the judgment ref since they last did. Until they have, the
+        // judgment stores read the tree.
+        let judgment_caches_current = match fts.as_ref() {
+            Some(fts) => match crate::caches::catch_up(&repo, fts, LOCAL_REF) {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("asd: judgment caches not brought up to date (non-fatal): {e}");
+                    false
+                }
+            },
+            None => false,
+        };
+
         let engine = Self {
             repo,
             policy: Arc::new(PermissivePolicyGate),
             audit: Arc::new(NullSink),
-            ref_name: "main".to_string(),
+            ref_name: LOCAL_REF.to_string(),
+            judgment_ref,
             ratify: None,
             db_path: Some(db_path.to_path_buf()),
             fts,
+            identity: Some(identity),
+            read_only: false,
+            judgment_caches_current,
         };
 
         // Auto-hydrate from sidecar when the DB is empty (fresh clone or
@@ -227,15 +206,102 @@ impl Engine {
         let storage = SqliteStorage::in_memory().map_err(|e| AsdError::Other(e.to_string()))?;
         let repo = Repository::new(Box::new(storage));
         repo.init()?;
+        crate::layout::split(&repo, None)?;
         Ok(Self {
             repo,
             policy: Arc::new(PermissivePolicyGate),
             audit: Arc::new(NullSink),
-            ref_name: "main".to_string(),
+            ref_name: LOCAL_REF.to_string(),
+            judgment_ref: JUDGMENT_REF.to_string(),
             ratify: None,
             db_path: None,
             fts: None,
+            identity: None,
+            read_only: false,
+            judgment_caches_current: false,
         })
+    }
+
+    /// Open an existing store for reading only (DESIGN.md Plan W t-008), for
+    /// a reader serving a store it doesn't own: a hub, CTXone, `asd-serve`
+    /// on someone else's store. Unlike [`open_sqlite`](Self::open_sqlite) it
+    /// runs no `init`, moves, splits or folds nothing, doesn't hydrate,
+    /// rebuild or warm a cache, and doesn't sync the namespace older binaries
+    /// use; a store no build has split is read as it is. The caches are
+    /// opened read-only, and the judgment caches are read only while they
+    /// mirror the judgment ref.
+    ///
+    /// The store is the one in the namespace its id gives it, or, failing
+    /// that, its directory's ([`crate::store_id`]); see
+    /// [`open_read_only_in`](Self::open_read_only_in) to name it. A missing
+    /// database is an error, and none is created. (AgentStateGraph itself has
+    /// no read-only open: on a store it has never opened, opening stamps its
+    /// schema version.)
+    pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        let identity = StoreIdentity::for_db(db_path).ok();
+        let candidates: Vec<agentstategraph_core::Namespace> = identity
+            .iter()
+            .flat_map(|i| [i.namespace.clone(), i.directory_namespace.clone()])
+            .collect();
+        Self::open_read_only_from(db_path, candidates, identity)
+    }
+
+    /// [`open_read_only`](Self::open_read_only) of the store in `namespace`.
+    pub fn open_read_only_in(db_path: &Path, namespace: &str) -> Result<Self> {
+        let ns = agentstategraph_core::Namespace::new(namespace)
+            .map_err(|e| AsdError::Other(format!("namespace {namespace:?}: {e}")))?;
+        Self::open_read_only_from(db_path, vec![ns], None)
+    }
+
+    fn open_read_only_from(
+        db_path: &Path,
+        candidates: Vec<agentstategraph_core::Namespace>,
+        identity: Option<StoreIdentity>,
+    ) -> Result<Self> {
+        if !db_path.is_file() {
+            return Err(AsdError::Other(format!(
+                "no ASD store at {}",
+                db_path.display()
+            )));
+        }
+        let storage = SqliteStorage::open(db_path).map_err(|e| AsdError::Other(e.to_string()))?;
+        let base = Repository::new(Box::new(storage));
+        let tried: Vec<String> = candidates.iter().map(|n| n.as_str().to_string()).collect();
+        let repo = candidates
+            .into_iter()
+            .map(|ns| base.fork_namespace(ns))
+            .find(|r| r.head(LOCAL_REF).is_ok())
+            .ok_or_else(|| {
+                AsdError::Other(format!(
+                    "no ASD store in namespace(s) {} of {}",
+                    tried.join(", "),
+                    db_path.display()
+                ))
+            })?;
+        let judgment_ref = crate::layout::judgment_ref(&repo, LOCAL_REF).to_string();
+        let fts = SearchFtsDb::open_read_only(db_path).ok();
+        let judgment_caches_current = fts
+            .as_ref()
+            .is_some_and(|f| crate::caches::is_current(&repo, f, LOCAL_REF));
+        Ok(Self {
+            repo,
+            policy: Arc::new(PermissivePolicyGate),
+            audit: Arc::new(NullSink),
+            ref_name: LOCAL_REF.to_string(),
+            judgment_ref,
+            ratify: None,
+            db_path: Some(db_path.to_path_buf()),
+            fts,
+            identity,
+            read_only: true,
+            judgment_caches_current,
+        })
+    }
+
+    /// The cache connection the judgment stores (ledger, feedback, effects)
+    /// may read: `fts`, while the judgment caches mirror the judgment ref.
+    pub fn judgment_cache(&self) -> Option<&SearchFtsDb> {
+        self.fts.as_ref().filter(|_| self.judgment_caches_current)
     }
 
     pub fn set_policy(&mut self, policy: Arc<dyn PolicyGate>) {
@@ -420,6 +486,28 @@ impl Engine {
     }
 }
 
+/// What this process wrote to the judgment ref goes to the namespace older
+/// `asd` binaries use before the engine goes away, so the next open (theirs
+/// or ours) finds the two in step and has nothing to write. Opening only
+/// writes when an older binary changed something. See
+/// [`crate::layout::sync_compat`]. Failures are reported, never raised: the
+/// next open retries.
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if self.read_only {
+            return;
+        }
+        if let Some(identity) = &self.identity
+            && let Err(e) = crate::layout::sync_compat(&self.repo, identity, self.fts.as_ref())
+        {
+            eprintln!(
+                "asd: could not sync namespace {} for older asd binaries (non-fatal): {e}",
+                identity.directory_namespace.as_str()
+            );
+        }
+    }
+}
+
 /// Result of [`Engine::warm_caches`].
 #[derive(Debug, Clone, Default)]
 pub struct CacheWarmSummary {
@@ -432,46 +520,4 @@ pub struct CacheWarmSummary {
     /// `true` when the engine has no SQLite connection (in-memory engines) —
     /// there are no caches to warm.
     pub skipped: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Engine;
-
-    #[test]
-    fn sqlite_namespace_uses_project_directory_name() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let project = temp.path().join("AcmeFlow-ios");
-        std::fs::create_dir(&project).expect("project directory");
-        let namespace =
-            Engine::namespace_for_db(&project.join(".asd-state.db")).expect("valid namespace");
-
-        assert_eq!(namespace.as_str(), "AcmeFlow-ios");
-    }
-
-    #[test]
-    fn sanitize_namespace_maps_invalid_dir_names() {
-        // Valid names pass through unchanged (existing projects keep their ns).
-        assert_eq!(Engine::sanitize_namespace("AcmeFlow-ios"), "AcmeFlow-ios");
-        assert_eq!(Engine::sanitize_namespace("my_repo-2"), "my_repo-2");
-        // Dots, spaces, and other chars → '_' (e.g. tempdirs like `.tmpAbc`).
-        assert_eq!(Engine::sanitize_namespace(".tmpAbc"), "_tmpAbc");
-        assert_eq!(Engine::sanitize_namespace("my project.v2"), "my_project_v2");
-        // Length is capped at the engine's 64-char max.
-        assert_eq!(Engine::sanitize_namespace(&"a".repeat(100)).len(), 64);
-        // Non-ASCII chars each become '_' (still a valid, non-empty namespace).
-        assert_eq!(Engine::sanitize_namespace("。。"), "__");
-        // Only a genuinely empty name falls back to the placeholder.
-        assert_eq!(Engine::sanitize_namespace(""), "project");
-    }
-
-    #[test]
-    fn namespace_for_dotted_dir_no_longer_errors() {
-        let temp = tempfile::tempdir().expect("temp directory");
-        let project = temp.path().join(".hidden.proj");
-        std::fs::create_dir(&project).expect("project directory");
-        let namespace =
-            Engine::namespace_for_db(&project.join(".asd-state.db")).expect("valid namespace");
-        assert_eq!(namespace.as_str(), "_hidden_proj");
-    }
 }

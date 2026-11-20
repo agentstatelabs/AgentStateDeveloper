@@ -209,6 +209,19 @@ pub struct SearchFtsDb {
 }
 
 impl SearchFtsDb {
+    /// Open the caches in an existing `db_path` for reading only (Plan W
+    /// t-008): no table is created or migrated, and nothing can be written.
+    /// A read of a table the store doesn't have fails, and callers fall back
+    /// to the tree as they do on a cold cache.
+    pub fn open_read_only(db_path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        Ok(Self { conn })
+    }
+
     /// Open (or create) the FTS index in `db_path`.
     ///
     /// Pragmas are tuned adaptively based on DB file size.  Users can override
@@ -351,6 +364,19 @@ impl SearchFtsDb {
             CREATE INDEX IF NOT EXISTS idx_asd_fb_symbol  ON asd_feedback(symbol_id);
             CREATE INDEX IF NOT EXISTS idx_asd_fb_qname   ON asd_feedback(symbol_qname);
             CREATE INDEX IF NOT EXISTS idx_asd_fb_verdict ON asd_feedback(verdict);",
+        )?;
+        // Plan W t-005: the feedback cache keyed like the others, by
+        // `<namespace>:<ref>`, one JSON body per entry. `asd_feedback` above
+        // stays as it was for releases before Plan W, which read and write it.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS asd_feedback_cache (
+                entry_id  TEXT NOT NULL,
+                ref_name  TEXT NOT NULL,
+                symbol_id TEXT NOT NULL,
+                body      TEXT NOT NULL,
+                PRIMARY KEY (entry_id, ref_name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_asd_fbc_ref ON asd_feedback_cache(ref_name);",
         )?;
         // Plan J t-014: add expires_at to pre-existing tables (DBs
         // created before 1.0.48). ALTER...ADD COLUMN errors if the
@@ -1308,6 +1334,26 @@ impl SearchFtsDb {
         Ok(rows)
     }
 
+    /// A value from `asd_index_meta`, the store's small key-value table.
+    pub fn meta_get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM asd_index_meta WHERE key = ?1 LIMIT 1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// Set a value in `asd_index_meta`.
+    pub fn meta_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO asd_index_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     /// Number of ledger rows cached for this (symbol_id, ref_name) pair.
     /// Returns 0 when the symbol hasn't been cached yet — triggers git fallback.
     pub fn ledger_entry_count_for(&self, symbol_id: &str, ref_name: &str) -> usize {
@@ -1662,6 +1708,189 @@ impl SearchFtsDb {
         }
         self.conn.execute_batch("COMMIT;")?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Plan W t-005: keyed feedback cache, and whole-key replacement
+    // -----------------------------------------------------------------------
+
+    /// Feedback rows cached under `key`.
+    pub fn feedback_cache_count(&self, key: &str) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM asd_feedback_cache WHERE ref_name = ?1",
+                params![key],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize
+    }
+
+    /// Insert or replace one feedback entry under `key`.
+    pub fn upsert_feedback_cache(&self, e: &FeedbackEntry, key: &str) -> rusqlite::Result<()> {
+        let body = serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO asd_feedback_cache (entry_id, ref_name, symbol_id, body)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![e.entry_id, key, e.symbol_id, body],
+        )?;
+        Ok(())
+    }
+
+    /// Remove one feedback entry from under `key`; returns rows removed.
+    pub fn delete_feedback_cache(&self, entry_id: &str, key: &str) -> rusqlite::Result<usize> {
+        self.conn.execute(
+            "DELETE FROM asd_feedback_cache WHERE entry_id = ?1 AND ref_name = ?2",
+            params![entry_id, key],
+        )
+    }
+
+    /// Every feedback entry cached under `key`, newest first.
+    pub fn list_feedback_cache(&self, key: &str) -> rusqlite::Result<Vec<FeedbackEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM asd_feedback_cache WHERE ref_name = ?1")?;
+        let mut entries: Vec<FeedbackEntry> = stmt
+            .query_map(params![key], |row| row.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .filter_map(|body| serde_json::from_str(&body).ok())
+            .collect();
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(entries)
+    }
+
+    /// Run `f` in one transaction.
+    fn in_transaction(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute_batch("BEGIN;")?;
+        match f(&self.conn) {
+            Ok(()) => self.conn.execute_batch("COMMIT;"),
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Make the ledger rows under `key` exactly `entries`, in one
+    /// transaction: rows for entries no longer held go.
+    pub fn replace_ledger_cache(&self, key: &str, entries: &[LedgerEntry]) -> rusqlite::Result<()> {
+        self.in_transaction(|c| {
+            c.execute(
+                "DELETE FROM asd_ledger_cache WHERE ref_name = ?1",
+                params![key],
+            )?;
+            for e in entries {
+                let body = serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string());
+                c.execute(
+                    "INSERT OR REPLACE INTO asd_ledger_cache (entry_id, symbol_id, ref_name, body)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![e.entry_id, e.symbol_id, key, body],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Make the ledger rows of the symbols in `symbols` under `key` exactly
+    /// `entries` (all of which belong to those symbols), in one transaction.
+    pub fn replace_ledger_rows_for(
+        &self,
+        key: &str,
+        symbols: &[String],
+        entries: &[LedgerEntry],
+    ) -> rusqlite::Result<()> {
+        self.in_transaction(|c| {
+            for sid in symbols {
+                c.execute(
+                    "DELETE FROM asd_ledger_cache WHERE symbol_id = ?1 AND ref_name = ?2",
+                    params![sid, key],
+                )?;
+            }
+            for e in entries {
+                let body = serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string());
+                c.execute(
+                    "INSERT OR REPLACE INTO asd_ledger_cache (entry_id, symbol_id, ref_name, body)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![e.entry_id, e.symbol_id, key, body],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Make the effects rows under `key` exactly `decls`.
+    pub fn replace_effects_cache(
+        &self,
+        key: &str,
+        decls: &[(String, EffectDecl)],
+    ) -> rusqlite::Result<()> {
+        self.in_transaction(|c| {
+            c.execute(
+                "DELETE FROM asd_effects_cache WHERE ref_name = ?1",
+                params![key],
+            )?;
+            for (sid, decl) in decls {
+                let body = serde_json::to_string(decl).unwrap_or_else(|_| "{}".to_string());
+                c.execute(
+                    "INSERT OR REPLACE INTO asd_effects_cache (symbol_id, ref_name, body)
+                     VALUES (?1, ?2, ?3)",
+                    params![sid, key, body],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Make the feedback rows under `key` exactly `entries`.
+    pub fn replace_feedback_cache(
+        &self,
+        key: &str,
+        entries: &[FeedbackEntry],
+    ) -> rusqlite::Result<()> {
+        self.in_transaction(|c| {
+            c.execute(
+                "DELETE FROM asd_feedback_cache WHERE ref_name = ?1",
+                params![key],
+            )?;
+            for e in entries {
+                let body = serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string());
+                c.execute(
+                    "INSERT OR REPLACE INTO asd_feedback_cache (entry_id, ref_name, symbol_id, body)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![e.entry_id, key, e.symbol_id, body],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Make the feedback rows of the symbols in `symbols` under `key`
+    /// exactly `entries`.
+    pub fn replace_feedback_rows_for(
+        &self,
+        key: &str,
+        symbols: &[String],
+        entries: &[FeedbackEntry],
+    ) -> rusqlite::Result<()> {
+        self.in_transaction(|c| {
+            for sid in symbols {
+                c.execute(
+                    "DELETE FROM asd_feedback_cache WHERE symbol_id = ?1 AND ref_name = ?2",
+                    params![sid, key],
+                )?;
+            }
+            for e in entries {
+                let body = serde_json::to_string(e).unwrap_or_else(|_| "{}".to_string());
+                c.execute(
+                    "INSERT OR REPLACE INTO asd_feedback_cache (entry_id, ref_name, symbol_id, body)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![e.entry_id, key, e.symbol_id, body],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Secondary file-stem scan: return one representative symbol per file

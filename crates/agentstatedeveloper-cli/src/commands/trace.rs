@@ -242,10 +242,15 @@ pub fn run(cfg: &Config, args: TraceArgs) -> Result<()> {
                 .iter()
                 .any(|c| c == &callee.symbol_id);
 
-            let path = paths::edge_evidence_path(&caller.symbol_id, &callee.symbol_id);
+            // Edge evidence is judgment (Plan W t-003).
+            let (at, root) = agentstatedeveloper_core::layout::edge_evidence_root(
+                &engine.repo,
+                &engine.ref_name,
+            );
+            let path = paths::edge_evidence_path(&root, &caller.symbol_id, &callee.symbol_id);
             let mut ev = engine
                 .repo
-                .get_tree(&engine.ref_name, &path)
+                .get_tree(at, &path)
                 .ok()
                 .and_then(|v| serde_json::from_value::<EdgeEvidence>(v).ok())
                 .unwrap_or_else(|| {
@@ -271,7 +276,7 @@ pub fn run(cfg: &Config, args: TraceArgs) -> Result<()> {
             );
             engine
                 .repo
-                .set_json(&engine.ref_name, &path, &serde_json::to_value(&ev)?, opts)?;
+                .set_json(at, &path, &serde_json::to_value(&ev)?, opts)?;
         }
     }
 

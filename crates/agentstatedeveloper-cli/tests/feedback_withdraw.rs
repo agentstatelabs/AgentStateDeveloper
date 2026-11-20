@@ -108,8 +108,9 @@ fn withdrawal_reaches_both_read_paths() {
 
     // Prove the cache is actually populated, or the rest proves nothing.
     let fts = agentstatedeveloper_core::SearchFtsDb::open(&db).expect("fts");
+    let cache_key = agentstatedeveloper_core::caches::key(&engine.repo, &engine.judgment_ref);
     assert!(
-        fts.feedback_count() > 0,
+        fts.feedback_cache_count(&cache_key) > 0,
         "cache cold — list_all would bypass it and this test would be vacuous"
     );
 
@@ -118,7 +119,7 @@ fn withdrawal_reaches_both_read_paths() {
         .unwrap();
 
     // Path 1: the SQLite cache, read directly.
-    let cached = fts.list_all_feedback().expect("cache read");
+    let cached = fts.list_feedback_cache(&cache_key).expect("cache read");
     assert_eq!(cached.len(), 1);
     assert!(
         cached[0].is_withdrawn(),

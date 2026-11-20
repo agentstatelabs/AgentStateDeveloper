@@ -68,11 +68,12 @@ pub fn assemble_symbol_context(
     // t-013: per-edge runtime confidence (callee_id → (confidence, static_known))
     // for this symbol's outgoing edges, from the edge-evidence sidecar.
     let edge_ev: HashMap<String, (f64, bool)> = {
+        let (at, root) = crate::layout::edge_evidence_root(&engine.repo, &engine.ref_name);
         let tree = engine
             .repo
             .get_tree(
-                &engine.ref_name,
-                &crate::paths::edge_evidence_from_prefix(&symbol.symbol_id),
+                at,
+                &crate::paths::edge_evidence_from_prefix(&root, &symbol.symbol_id),
             )
             .unwrap_or(Value::Null);
         let mut m = HashMap::new();
@@ -120,8 +121,18 @@ pub fn assemble_symbol_context(
     // Effects.
     let effects = effect_store.get_effects(&engine.ref_name, &symbol.symbol_id)?;
 
-    // Ledger — all entries, newest first.
-    let ledger = ledger_store.list_entries(&engine.ref_name, &symbol.symbol_id)?;
+    // Ledger — all entries, newest first. Judgment about this symbol filed
+    // under another id (another machine's first index saw it elsewhere) is
+    // found through the judged-symbol table (Plan W t-004).
+    let mut ledger = ledger_store.list_entries(&engine.ref_name, &symbol.symbol_id)?;
+    let aliases =
+        crate::judged::aliases_of(&engine.repo, &engine.ref_name, &engine.judgment_ref, symbol);
+    if !aliases.is_empty() {
+        for alias in &aliases {
+            ledger.extend(ledger_store.list_entries(&engine.ref_name, alias)?);
+        }
+        ledger.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    }
 
     // Group ledger by kind for readability.
     let mut invariants: Vec<Value> = Vec::new();

@@ -40,18 +40,29 @@ pub enum RegistryError {
 pub type Result<T> = std::result::Result<T, RegistryError>;
 
 /// One registered repo.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RepoEntry {
     pub name: String,
     pub path: PathBuf,
     pub registered_at: Option<DateTime<Utc>>,
+    /// The store's id (Plan W t-001): `ASD_REPO_ID`, or the normalized
+    /// `origin` URL. Every clone and worktree of a repo shares it.
+    pub store_id: Option<String>,
+    /// The `origin` URL the id came from, as git reports it.
+    pub remote: Option<String>,
+    /// Fields this build doesn't know, kept so a rewrite doesn't drop what a
+    /// newer client added.
+    pub extra: toml::Table,
 }
 
 /// Parsed registry. `BTreeMap` keeps disk order deterministic.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Registry {
     active: Option<String>,
     repos: BTreeMap<String, RepoEntry>,
+    /// Unknown fields under `[active]`, and top-level keys, kept on rewrite.
+    active_extra: toml::Table,
+    root_extra: toml::Table,
 }
 
 impl Registry {
@@ -127,26 +138,60 @@ impl Registry {
     }
 
     /// Register (or update) a repo. Absolute path required; name must pass
-    /// the rules in the schema doc.
+    /// the rules in the schema doc. Re-registering keeps the entry's
+    /// timestamp, store id, remote and unknown fields.
     pub fn register(&mut self, name: &str, path: &Path) -> Result<()> {
         validate_name(name)?;
         if !path.is_absolute() {
             return Err(RegistryError::NonAbsolutePath(path.display().to_string()));
         }
-        let registered_at = self
-            .repos
-            .get(name)
-            .and_then(|e| e.registered_at)
-            .or_else(|| Some(now_utc()));
+        let existing = self.repos.remove(name);
+        let (registered_at, store_id, remote, extra) = match existing {
+            Some(e) => (e.registered_at, e.store_id, e.remote, e.extra),
+            None => (None, None, None, toml::Table::new()),
+        };
         self.repos.insert(
             name.to_string(),
             RepoEntry {
                 name: name.to_string(),
                 path: path.to_path_buf(),
-                registered_at,
+                registered_at: registered_at.or_else(|| Some(now_utc())),
+                store_id,
+                remote,
+                extra,
             },
         );
         Ok(())
+    }
+
+    /// Record a registered repo's store id and remote. Returns whether
+    /// anything changed.
+    pub fn set_identity(
+        &mut self,
+        name: &str,
+        store_id: Option<&str>,
+        remote: Option<&str>,
+    ) -> Result<bool> {
+        let entry = self
+            .repos
+            .get_mut(name)
+            .ok_or_else(|| RegistryError::UnknownRepo(name.to_string()))?;
+        let store_id = store_id.map(str::to_string);
+        let remote = remote.map(str::to_string);
+        if entry.store_id == store_id && entry.remote == remote {
+            return Ok(false);
+        }
+        entry.store_id = store_id;
+        entry.remote = remote;
+        Ok(true)
+    }
+
+    /// Registered repos with this store id.
+    pub fn by_store_id(&self, store_id: &str) -> Vec<&RepoEntry> {
+        self.repos
+            .values()
+            .filter(|e| e.store_id.as_deref() == Some(store_id))
+            .collect()
     }
 
     /// Remove a repo. Clears the active pointer if it pointed at this name.
@@ -218,6 +263,9 @@ pub fn find_db_upwards() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// On-disk shape. Kept private so callers can't accidentally bypass invariants.
+/// Every level keeps the keys it doesn't know (`extra`), as
+/// `docs/repo-registry.md` requires: a newer client's fields survive an
+/// older client's rewrite.
 #[derive(Serialize, Deserialize, Default)]
 struct DiskRoot {
     #[serde(default)]
@@ -226,12 +274,16 @@ struct DiskRoot {
     active: Option<DiskActive>,
     #[serde(default)]
     repos: BTreeMap<String, DiskRepo>,
+    #[serde(flatten, default)]
+    extra: toml::Table,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct DiskActive {
     #[serde(default)]
     repo: Option<String>,
+    #[serde(flatten, default)]
+    extra: toml::Table,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,6 +291,12 @@ struct DiskRepo {
     path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     registered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
+    #[serde(flatten, default)]
+    extra: toml::Table,
 }
 
 fn parse(raw: &str) -> Result<Registry> {
@@ -262,14 +320,23 @@ fn parse(raw: &str) -> Result<Registry> {
                 name,
                 path,
                 registered_at,
+                store_id: r.store_id,
+                remote: r.remote,
+                extra: r.extra,
             },
         );
     }
-    let active = root
-        .active
-        .and_then(|a| a.repo)
-        .filter(|s| !s.is_empty() && repos.contains_key(s));
-    Ok(Registry { active, repos })
+    let (active, active_extra) = match root.active {
+        Some(a) => (a.repo, a.extra),
+        None => (None, toml::Table::new()),
+    };
+    let active = active.filter(|s| !s.is_empty() && repos.contains_key(s));
+    Ok(Registry {
+        active,
+        repos,
+        active_extra,
+        root_extra: root.extra,
+    })
 }
 
 fn serialize(reg: &Registry) -> String {
@@ -277,6 +344,7 @@ fn serialize(reg: &Registry) -> String {
         version: Some(SCHEMA_VERSION),
         active: Some(DiskActive {
             repo: reg.active.clone(),
+            extra: reg.active_extra.clone(),
         }),
         repos: reg
             .repos
@@ -289,10 +357,14 @@ fn serialize(reg: &Registry) -> String {
                         registered_at: e
                             .registered_at
                             .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                        store_id: e.store_id.clone(),
+                        remote: e.remote.clone(),
+                        extra: e.extra.clone(),
                     },
                 )
             })
             .collect(),
+        extra: reg.root_extra.clone(),
     };
     toml::to_string_pretty(&root).unwrap_or_else(|_| String::new())
 }
@@ -516,5 +588,73 @@ mod tests {
         r.register("a", &PathBuf::from("/tmp/a-moved.db")).unwrap();
         assert_eq!(r.get("a").unwrap().registered_at, t0);
         assert_eq!(r.get("a").unwrap().path, PathBuf::from("/tmp/a-moved.db"));
+    }
+
+    #[test]
+    fn unknown_fields_survive_a_rewrite() {
+        let p = temp_path("unknown");
+        std::fs::write(
+            &p,
+            r#"version = 1
+future_top = "keep me"
+
+[active]
+repo = "a"
+cursor = 3
+
+[repos.a]
+path = "/tmp/a/.asd-state.db"
+store_id = "gitlab.example.com/team/a"
+remote = "git@gitlab.example.com:team/a.git"
+hub = "https://hub.example.com"
+
+[repos.a.limits]
+max = 5
+"#,
+        )
+        .unwrap();
+        let mut r = Registry::load_from(&p).unwrap();
+        let a = r.get("a").unwrap();
+        assert_eq!(a.store_id.as_deref(), Some("gitlab.example.com/team/a"));
+        assert_eq!(
+            a.remote.as_deref(),
+            Some("git@gitlab.example.com:team/a.git")
+        );
+        r.register("b", &PathBuf::from("/tmp/b/.asd-state.db"))
+            .unwrap();
+        r.save_to(&p).unwrap();
+
+        let raw = std::fs::read_to_string(&p).unwrap();
+        for kept in [
+            "future_top = \"keep me\"",
+            "cursor = 3",
+            "hub = \"https://hub.example.com\"",
+            "max = 5",
+            "store_id = \"gitlab.example.com/team/a\"",
+        ] {
+            assert!(raw.contains(kept), "{kept} was dropped:\n{raw}");
+        }
+        let again = Registry::load_from(&p).unwrap();
+        assert_eq!(again, r);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn set_identity_records_and_reports_changes() {
+        let mut r = Registry::default();
+        r.register("a", &PathBuf::from("/tmp/a.db")).unwrap();
+        assert!(
+            r.set_identity("a", Some("h/t/a"), Some("git@h:t/a"))
+                .unwrap()
+        );
+        assert!(
+            !r.set_identity("a", Some("h/t/a"), Some("git@h:t/a"))
+                .unwrap()
+        );
+        assert_eq!(r.by_store_id("h/t/a").len(), 1);
+        // Re-registering (a moved path) keeps the identity.
+        r.register("a", &PathBuf::from("/tmp/a2.db")).unwrap();
+        assert_eq!(r.get("a").unwrap().store_id.as_deref(), Some("h/t/a"));
+        assert!(r.set_identity("nope", None, None).is_err());
     }
 }

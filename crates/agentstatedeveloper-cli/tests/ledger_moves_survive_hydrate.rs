@@ -70,14 +70,16 @@ fn id_of(engine: &Engine, qname: &str) -> String {
 }
 
 fn head(engine: &Engine) -> String {
-    engine.repo.log(&engine.ref_name, 1).unwrap()[0].id.to_hex()
+    engine.repo.log(&engine.judgment_ref, 1).unwrap()[0]
+        .id
+        .to_hex()
 }
 
 /// Descriptions of the commits made since `since`.
 fn commits_since(engine: &Engine, since: &str) -> Vec<String> {
     engine
         .repo
-        .log(&engine.ref_name, 500)
+        .log(&engine.judgment_ref, 500)
         .unwrap()
         .into_iter()
         .take_while(|c| c.id.to_hex() != since)
@@ -87,7 +89,7 @@ fn commits_since(engine: &Engine, since: &str) -> Vec<String> {
 
 /// Every symbol `entry_id` is stored under, read from the store itself.
 fn stored_at(engine: &Engine, entry_id: &str) -> Vec<String> {
-    let mut at: Vec<String> = match engine.repo.get_tree(&engine.ref_name, "/asd/v1/ledger") {
+    let mut at: Vec<String> = match engine.repo.get_tree(&engine.judgment_ref, "/asd/v1/ledger") {
         Ok(Value::Object(by_symbol)) => by_symbol
             .into_iter()
             .filter(|(_, entries)| entries.get(entry_id).is_some())
@@ -104,7 +106,7 @@ fn stored(engine: &Engine, symbol_id: &str, entry_id: &str) -> LedgerEntry {
         engine
             .repo
             .get_json(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 &format!("/asd/v1/ledger/{symbol_id}/{entry_id}"),
             )
             .unwrap(),
@@ -118,7 +120,7 @@ fn cached_symbol(db: &Path, entry_id: &str) -> Option<String> {
     rusqlite::Connection::open(db)
         .unwrap()
         .query_row(
-            "SELECT symbol_id FROM asd_ledger_cache WHERE entry_id = ?1",
+            "SELECT symbol_id FROM asd_ledger_cache WHERE entry_id = ?1 AND ref_name LIKE '%:judgment'",
             [entry_id],
             |r| r.get(0),
         )
@@ -273,7 +275,7 @@ fn hydrating_an_empty_store_files_each_entry_once_in_one_commit() {
     }
     let ledger_commits: Vec<String> = engine
         .repo
-        .log(&engine.ref_name, 500)
+        .log(&engine.judgment_ref, 500)
         .unwrap()
         .into_iter()
         .map(|c| c.intent.description)
@@ -471,7 +473,7 @@ fn repair_keeps_one_copy_of_a_duplicated_entry() {
         engine
             .repo
             .set_json(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 "/asd/v1/ledger/sym_emptied",
                 &serde_json::json!({}),
                 agentstategraph::CommitOptions::new(
@@ -514,7 +516,7 @@ fn repair_keeps_one_copy_of_a_duplicated_entry() {
         String::from_utf8_lossy(&fix.stderr)
     );
     let engine = Engine::open_sqlite(&db).unwrap();
-    let log = engine.repo.log(&engine.ref_name, 2).unwrap();
+    let log = engine.repo.log(&engine.judgment_ref, 2).unwrap();
     assert_eq!(log[1].id.to_hex(), before, "more than one commit");
     assert_eq!(stored_at(&engine, &dup.entry_id), vec![a.clone()]);
     assert_eq!(cached_symbol(&db, &dup.entry_id), Some(a.clone()));
@@ -522,7 +524,7 @@ fn repair_keeps_one_copy_of_a_duplicated_entry() {
         engine
             .repo
             .get_json(
-                &engine.ref_name,
+                &engine.judgment_ref,
                 &format!("/asd/v1/ledger-idx/{}", dup.entry_id)
             )
             .unwrap(),

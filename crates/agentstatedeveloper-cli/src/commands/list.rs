@@ -62,10 +62,16 @@ pub enum ListCmd {
     Stats,
 }
 
+/// The subtree at `prefix`, read from the judgment ref when it is judgment.
 fn tree_or_empty(engine: &Engine, prefix: &str) -> Value {
+    let ref_name = if agentstatedeveloper_core::layout::is_judgment_path(prefix) {
+        &engine.judgment_ref
+    } else {
+        &engine.ref_name
+    };
     engine
         .repo
-        .get_tree(&engine.ref_name, prefix)
+        .get_tree(ref_name, prefix)
         .unwrap_or(Value::Object(Default::default()))
 }
 

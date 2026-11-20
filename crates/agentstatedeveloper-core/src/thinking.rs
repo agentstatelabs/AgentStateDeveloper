@@ -357,7 +357,7 @@ pub fn gather_prior_thinking_all(engine: &Engine, min_confidence: f64) -> PriorT
 /// supersede-filtered — pass each bucket through [`live_entries`].
 pub fn all_ledger_buckets(engine: &Engine) -> Vec<(String, Vec<LedgerEntry>)> {
     let prefix = format!("{}/ledger", crate::paths::ASD_ROOT);
-    let tree = match engine.repo.get_tree(&engine.ref_name, &prefix) {
+    let tree = match engine.repo.get_tree(&engine.judgment_ref, &prefix) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };

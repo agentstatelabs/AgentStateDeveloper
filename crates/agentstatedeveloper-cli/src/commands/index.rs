@@ -16,10 +16,7 @@ use clap::Args;
 
 use agentstatedeveloper_adapters::default_adapters;
 use agentstatedeveloper_core::search_fts::SearchFtsDb;
-use agentstatedeveloper_core::{
-    AsgFeedbackStore, EffectDecl, Engine, FeedbackStore, LedgerEntry, collect_source_files, paths,
-    run_index, sync_to_dir,
-};
+use agentstatedeveloper_core::{Engine, collect_source_files, run_index, sync_to_dir};
 
 use crate::commands::init::find_project_root;
 use crate::config::Config;
@@ -229,57 +226,16 @@ pub fn run(cfg: &Config, args: IndexArgs) -> Result<()> {
     }
 
     // --- SQLite cache reconciliation ---
-    // Pull authoritative git entries into SQLite so subsequent hot-path reads
-    // hit the fast path immediately after `asd index`.
+    // Replace the judgment caches (ledger, feedback, effects) from the trees
+    // so subsequent hot-path reads hit the fast path immediately after
+    // `asd index`, and nothing cached outlives the tree (Plan W t-005; this
+    // only ever added rows before, and drifted). `ledger-idx` is rebuilt from
+    // the ledger too.
     if let Ok(fts) = SearchFtsDb::open(&cfg.db_path) {
-        // Feedback
-        let fb_store = AsgFeedbackStore::new(&engine.repo);
-        if let Ok(all_fb) = fb_store.list_all(&engine.ref_name) {
-            if !all_fb.is_empty() {
-                if let Err(e) = fts.sync_feedback_entries(&all_fb) {
-                    eprintln!("asd: feedback cache sync warning: {e}");
-                }
-            }
-        }
-
-        // Ledger — walk the full tree and bulk-insert into SQLite.
-        let ledger_prefix = format!("{}/ledger", paths::ASD_ROOT);
-        if let Ok(serde_json::Value::Object(by_symbol)) =
-            engine.repo.get_tree(&engine.ref_name, &ledger_prefix)
+        if let Err(e) =
+            agentstatedeveloper_core::caches::rebuild(&engine.repo, &fts, &engine.ref_name)
         {
-            let mut ledger_pairs: Vec<(String, LedgerEntry)> = Vec::new();
-            for (sym_id, per_symbol) in &by_symbol {
-                if let serde_json::Value::Object(entries_map) = per_symbol {
-                    for ev in entries_map.values() {
-                        if let Ok(e) = serde_json::from_value::<LedgerEntry>(ev.clone()) {
-                            ledger_pairs.push((sym_id.clone(), e));
-                        }
-                    }
-                }
-            }
-            if !ledger_pairs.is_empty() {
-                if let Err(e) = fts.sync_ledger_entries(&ledger_pairs, &engine.ref_name) {
-                    eprintln!("asd: ledger cache sync warning: {e}");
-                }
-            }
-        }
-
-        // Effects — walk the effects tree and bulk-insert into SQLite.
-        let effects_prefix = format!("{}/effects", paths::ASD_ROOT);
-        if let Ok(serde_json::Value::Object(by_symbol)) =
-            engine.repo.get_tree(&engine.ref_name, &effects_prefix)
-        {
-            let mut effects_pairs: Vec<(String, EffectDecl)> = Vec::new();
-            for (sym_id, val) in &by_symbol {
-                if let Ok(decl) = serde_json::from_value::<EffectDecl>(val.clone()) {
-                    effects_pairs.push((sym_id.clone(), decl));
-                }
-            }
-            if !effects_pairs.is_empty() {
-                if let Err(e) = fts.sync_effects(&effects_pairs, &engine.ref_name) {
-                    eprintln!("asd: effects cache sync warning: {e}");
-                }
-            }
+            eprintln!("asd: judgment cache rebuild warning: {e}");
         }
     }
 
@@ -530,6 +486,10 @@ fn log_skipped(skipped: &[PathBuf], log: &mut Option<IndexLog>, show_on_stderr: 
 /// swallowed — this must never fail an index. Skipped entirely for ephemeral
 /// paths and when `ASD_NO_AUTO_REGISTER` is set; self-heal alone can be disabled
 /// with `ASD_NO_AUTO_PRUNE`.
+///
+/// Each entry records its store id and remote (Plan W t-001). A linked git
+/// worktree is not registered: it is the same repo as its main checkout, and
+/// shares its store id.
 fn auto_maintain_registry(db_path: &Path) {
     use agentstatedeveloper_core::registry::Registry;
 
@@ -553,6 +513,11 @@ fn auto_maintain_registry(db_path: &Path) {
     if std::env::var_os("ASD_NO_AUTO_REGISTER").is_some() || is_ephemeral_path(&abs) {
         return;
     }
+    let project_dir = abs.parent().unwrap_or(&abs);
+    let worktree = agentstatedeveloper_core::store_id::is_linked_worktree(project_dir);
+    let identity = agentstatedeveloper_core::store_id::StoreIdentity::for_project_dir(project_dir)
+        .ok()
+        .filter(|id| id.source != agentstatedeveloper_core::store_id::StoreIdSource::Directory);
 
     let default_name = abs
         .parent()
@@ -590,23 +555,45 @@ fn auto_maintain_registry(db_path: &Path) {
     let mut changed = !pruned.is_empty();
     let mut registered_new = false;
 
+    // The name this store is registered under, if it is.
+    let mut registered_as = None;
     match reg.get(&name).map(|e| e.path.clone()) {
         // Same repo already registered at this exact path — nothing to add.
-        Some(existing) if existing == abs => {}
+        Some(existing) if existing == abs => registered_as = Some(name.clone()),
+        // A worktree never takes over its main checkout's entry.
+        Some(_) if worktree => {}
         // Registered under this name but the path drifted — update it.
         Some(_) => {
             if reg.register(&name, &abs).is_ok() {
                 changed = true;
+                registered_as = Some(name.clone());
             }
         }
         // Registered under a *different* name — the user named it on purpose;
         // leave it.
-        None if reg.list().iter().any(|e| e.path == abs) => {}
+        None if reg.list().iter().any(|e| e.path == abs) => {
+            registered_as = reg
+                .list()
+                .iter()
+                .find(|e| e.path == abs)
+                .map(|e| e.name.clone());
+        }
+        // A worktree is its main checkout's repo, not a new one.
+        None if worktree => {}
         None => {
             if reg.register(&name, &abs).is_ok() {
                 changed = true;
                 registered_new = true;
+                registered_as = Some(name.clone());
             }
+        }
+    }
+    if let (Some(entry), Some(identity)) = (registered_as, identity.as_ref()) {
+        if reg
+            .set_identity(&entry, Some(&identity.store_id), identity.remote.as_deref())
+            .unwrap_or(false)
+        {
+            changed = true;
         }
     }
 

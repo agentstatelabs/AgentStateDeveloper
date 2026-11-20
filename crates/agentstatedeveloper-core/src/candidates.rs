@@ -528,7 +528,7 @@ fn ledger_anchor_pass(
 
     // Fallback: git object store (used when FTS index is absent or empty).
     let ledger_prefix = format!("{}/ledger", crate::paths::ASD_ROOT);
-    let ledger_tree = match engine.repo.get_tree(&engine.ref_name, &ledger_prefix) {
+    let ledger_tree = match engine.repo.get_tree(&engine.judgment_ref, &ledger_prefix) {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -1678,7 +1678,10 @@ pub fn apply_constraint_penalties(
     // candidate's file matches at least one glob. Entries without scope
     // apply globally (preserves the original Plan C t-003 semantics).
     if let Some(fts) = engine.fts.as_ref() {
-        if let Ok(pairs) = fts.symbols_with_constraint_penalties_scoped(&engine.ref_name) {
+        if let Ok(pairs) = fts.symbols_with_constraint_penalties_scoped(&crate::caches::key(
+            &engine.repo,
+            &engine.judgment_ref,
+        )) {
             if !pairs.is_empty() {
                 // Build sym_id → Vec<Option<Vec<String>>> so the same
                 // symbol may have several penalty entries (e.g. one global

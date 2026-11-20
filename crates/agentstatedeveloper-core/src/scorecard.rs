@@ -497,6 +497,7 @@ pub fn score(m: &Details) -> Scores {
 /// One tree read for the whole ledger, superseded entries dropped, keyed by
 /// symbol id.
 fn load_ledger(engine: &Engine, ref_name: &str) -> HashMap<String, Vec<LedgerEntry>> {
+    let ref_name = crate::layout::judgment_ref(&engine.repo, ref_name);
     let tree = engine
         .repo
         .get_tree(ref_name, "/asd/v1/ledger")

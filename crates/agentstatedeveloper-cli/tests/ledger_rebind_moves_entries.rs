@@ -59,7 +59,9 @@ fn note(engine: &Engine, symbol_id: &str, summary: &str) -> LedgerEntry {
 }
 
 fn head(engine: &Engine) -> String {
-    engine.repo.log(&engine.ref_name, 1).unwrap()[0].id.to_hex()
+    engine.repo.log(&engine.judgment_ref, 1).unwrap()[0]
+        .id
+        .to_hex()
 }
 
 fn id_of(engine: &Engine, qname: &str) -> String {
@@ -76,7 +78,7 @@ fn id_of(engine: &Engine, qname: &str) -> String {
 fn stored_under(engine: &Engine, symbol_id: &str) -> Vec<LedgerEntry> {
     match engine
         .repo
-        .get_json(&engine.ref_name, &format!("/asd/v1/ledger/{symbol_id}"))
+        .get_json(&engine.judgment_ref, &format!("/asd/v1/ledger/{symbol_id}"))
     {
         Ok(Value::Object(map)) => map
             .into_values()
@@ -93,7 +95,7 @@ fn cached(db: &Path, entry_id: &str) -> (String, Vec<String>) {
     let c = rusqlite::Connection::open(db).unwrap();
     let (symbol_id, body): (String, String) = c
         .query_row(
-            "SELECT symbol_id, body FROM asd_ledger_cache WHERE entry_id = ?1",
+            "SELECT symbol_id, body FROM asd_ledger_cache WHERE entry_id = ?1 AND ref_name LIKE '%:judgment'",
             [entry_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -201,7 +203,7 @@ fn tagging_orphans_is_one_commit_and_reaches_the_cache() {
 
     assert_eq!(summary.orphaned_tagged, 5);
     let mut tag_commits = 0;
-    for commit in engine.repo.log(&engine.ref_name, 50).unwrap() {
+    for commit in engine.repo.log(&engine.judgment_ref, 50).unwrap() {
         if commit.id.to_hex() == before {
             break;
         }
@@ -223,7 +225,7 @@ fn tagging_orphans_is_one_commit_and_reaches_the_cache() {
     assert_eq!(index(&engine, dir, &db).orphaned_tagged, 0);
     let after: Vec<String> = engine
         .repo
-        .log(&engine.ref_name, 10)
+        .log(&engine.judgment_ref, 10)
         .unwrap()
         .iter()
         .take_while(|c| c.id.to_hex() != settled)
@@ -261,7 +263,7 @@ fn rebind_from_an_orphaned_id_moves_its_entries() {
     let engine = Engine::open_sqlite(&f.db).unwrap();
     let a = id_of(&engine, "m.a");
     assert_eq!(report["to_symbol_id"], a.as_str());
-    let log = engine.repo.log(&engine.ref_name, 2).unwrap();
+    let log = engine.repo.log(&engine.judgment_ref, 2).unwrap();
     assert_eq!(log[1].id.to_hex(), before, "more than one commit");
 
     // The caches first: a read through the store repairs a stale row.
@@ -291,7 +293,7 @@ fn rebind_from_an_orphaned_id_moves_its_entries() {
             engine
                 .repo
                 .get_json(
-                    &engine.ref_name,
+                    &engine.judgment_ref,
                     &format!("/asd/v1/ledger-idx/{}", e.entry_id)
                 )
                 .unwrap(),
@@ -300,7 +302,7 @@ fn rebind_from_an_orphaned_id_moves_its_entries() {
     }
     let record = engine
         .repo
-        .get_json(&engine.ref_name, "/asd/v1/rebinds/sym_gone1")
+        .get_json(&engine.judgment_ref, "/asd/v1/rebinds/sym_gone1")
         .unwrap();
     assert_eq!(record["to_qname"], "m.a");
     let orphaned: Vec<String> = scan_asg(&engine.repo, &engine.ref_name)
@@ -348,7 +350,7 @@ fn a_rebind_map_is_checked_whole_then_applied_in_one_commit() {
     assert_eq!(report["rebinds"].as_array().unwrap().len(), 2);
 
     let engine = Engine::open_sqlite(&f.db).unwrap();
-    let log = engine.repo.log(&engine.ref_name, 2).unwrap();
+    let log = engine.repo.log(&engine.judgment_ref, 2).unwrap();
     assert_eq!(log[1].id.to_hex(), before, "more than one commit");
     assert_eq!(stored_under(&engine, &id_of(&engine, "m.a")).len(), 2);
     let b = stored_under(&engine, &id_of(&engine, "m.b"));
@@ -485,7 +487,10 @@ fn an_index_run_clears_orphan_tags_when_the_symbol_is_back() {
     let tagged = stored_under(&engine, &c).remove(0);
     agentstatedeveloper_core::SearchFtsDb::open(&db)
         .unwrap()
-        .upsert_ledger_entry(&tagged, &engine.ref_name)
+        .upsert_ledger_entry(
+            &tagged,
+            &agentstatedeveloper_core::caches::key(&engine.repo, &engine.judgment_ref),
+        )
         .unwrap();
     assert!(
         cached(&db, &entry.entry_id).1.iter().any(is_orphan_tag),
@@ -512,7 +517,7 @@ fn an_index_run_clears_orphan_tags_when_the_symbol_is_back() {
     let _ = gone;
     let tag_commits = engine
         .repo
-        .log(&engine.ref_name, 50)
+        .log(&engine.judgment_ref, 50)
         .unwrap()
         .into_iter()
         .take_while(|c| c.id.to_hex() != before)
@@ -527,7 +532,7 @@ fn an_index_run_clears_orphan_tags_when_the_symbol_is_back() {
     assert!(
         !engine
             .repo
-            .log(&engine.ref_name, 10)
+            .log(&engine.judgment_ref, 10)
             .unwrap()
             .into_iter()
             .take_while(|c| c.id.to_hex() != settled)
