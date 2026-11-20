@@ -56,36 +56,38 @@ git add .asd/conclusions/ 2>/dev/null || true
     HookDef {
         filename: "post-merge",
         trigger: "git merge / git pull",
-        command: "asd pull --quiet && asd conclusions import && asd index .",
-        purpose: "pull judgment from the hub (if any); import committed .asd/conclusions/ into local ledger and rebuild index",
+        command: "asd pull --quiet && asd conclusions import (git mode only) && asd index .",
+        purpose: "pull judgment from the hub, if any; else import committed .asd/conclusions/ into the local ledger; rebuild index",
         script: "#!/usr/bin/env sh
 # ASD post-merge hook — installed by `asd init`
 # Pull this repository's judgment from its hub, when it has one
 # (`asd remote add`; without one, `--quiet` does nothing). Plan B: pull any
 # new conclusion entries from the merged branch into the local ASG
-# database, then rebuild the derived semantic index.
+# database, then rebuild the derived semantic index. With a hub, the hub is
+# the source and import does nothing when ASD_HOOK is set.
 set -e
 asd pull --quiet --timeout 30 2>/dev/null || true
-asd conclusions import 2>/dev/null || true
+ASD_HOOK=post-merge asd conclusions import 2>/dev/null || true
 asd index .
 ",
     },
     HookDef {
         filename: "post-checkout",
         trigger: "git checkout / git switch",
-        command: "asd pull --quiet && asd conclusions import && asd index .",
-        purpose: "pull judgment from the hub (if any); sync local ledger to the checked-out branch's conclusions",
+        command: "asd pull --quiet && asd conclusions import (git mode only) && asd index .",
+        purpose: "pull judgment from the hub, if any; else sync the local ledger to the checked-out branch's conclusions",
         script: "#!/usr/bin/env sh
 # ASD post-checkout hook — installed by `asd init`
 # Pull this repository's judgment from its hub, when it has one
 # (`asd remote add`; without one, `--quiet` does nothing). Plan B: align
 # the local ledger with the checked-out branch's committed conclusions,
-# then rebuild the derived semantic index.
+# then rebuild the derived semantic index. With a hub, the hub is the
+# source and import does nothing when ASD_HOOK is set.
 # $3 is 1 for branch checkout, 0 for file checkout — only run on branch.
 [ \"$3\" = \"1\" ] || exit 0
 set -e
 asd pull --quiet --timeout 30 2>/dev/null || true
-asd conclusions import 2>/dev/null || true
+ASD_HOOK=post-checkout asd conclusions import 2>/dev/null || true
 asd index .
 ",
     },
@@ -177,6 +179,12 @@ pub fn run(cfg: &Config, args: InitArgs) -> Result<()> {
     } else {
         install_hooks(&project_root)?;
     }
+
+    // Plan W t-007: say how this repository's judgment travels.
+    println!(
+        "\n  judgment {}",
+        agentstatedeveloper_core::hub_sync::SyncMode::of(&cfg.db_path).describe()
+    );
 
     Ok(())
 }
@@ -467,6 +475,25 @@ pub fn hooks_path_is_set(root: &Path) -> bool {
             val.trim() == ".asd/hooks"
         })
         .unwrap_or(false)
+}
+
+/// With a hub (Plan W t-007), the post-merge and post-checkout hooks
+/// installed in `root` that still import `.asd/conclusions` on every run: an
+/// older `asd init` wrote them, without the `ASD_HOOK` that tells import to
+/// stand down.
+pub fn hooks_importing_despite_hub(root: &Path) -> Vec<&'static str> {
+    ["post-merge", "post-checkout"]
+        .into_iter()
+        .filter(|name| {
+            fs::read_to_string(root.join(".asd/hooks").join(name)).is_ok_and(|script| {
+                script.lines().any(|l| {
+                    !l.trim_start().starts_with('#')
+                        && l.contains("asd conclusions import")
+                        && !l.contains("ASD_HOOK=")
+                })
+            })
+        })
+        .collect()
 }
 
 pub fn find_project_root(db_path: &PathBuf) -> PathBuf {

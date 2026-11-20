@@ -138,6 +138,7 @@ fn add(cfg: &Config, args: RemoteAddArgs) -> Result<()> {
             "reachable": reachable.is_ok(),
             "error": reachable.err(),
             "hooks_updated": hooks,
+            "judgment": agentstatedeveloper_core::hub_sync::SyncMode::of(&cfg.db_path).describe(),
             "next": "asd pull, then asd push (the git hooks do both from now on)",
         }))?
     );
@@ -163,6 +164,7 @@ fn remove(cfg: &Config, args: RemoteRemoveArgs) -> Result<()> {
             "remote": args.name,
             "removed": removed,
             "token_forgotten": forgot,
+            "judgment": agentstatedeveloper_core::hub_sync::SyncMode::of(&cfg.db_path).describe(),
         }))?
     );
     Ok(())

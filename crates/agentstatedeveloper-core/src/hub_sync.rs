@@ -20,6 +20,11 @@
 //!   keeps the hub's head as an ancestor, so the next push is a
 //!   fast-forward. Two machines whose judgment began on its own (each store
 //!   made its `judgment` ref when it split) join on their first pull.
+//! - **The git sidecar** (Plan W t-007): with a remote, the hub is where
+//!   judgment comes from. The hooks still export `.asd/conclusions` on
+//!   commit, so judgment shows in git and in review, but stop importing it
+//!   on merge and checkout. Without a remote, nothing changes
+//!   ([`SyncMode`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -47,6 +52,63 @@ pub const OWN_STORE: &str = "me";
 
 /// Where a CTXone Hub serves ASD judgment, below its address.
 pub const HUB_PATH: &str = "/asd";
+
+/// Set by the git hooks when they run `asd` (`ASD_HOOK=post-merge`), so a
+/// command can tell a hook from a person. Older binaries ignore it, so the
+/// hooks keep working for a teammate who hasn't upgraded.
+pub const HOOK_ENV: &str = "ASD_HOOK";
+
+/// How a store's judgment travels between machines (Plan W t-007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SyncMode {
+    /// Through a hub: the hooks pull and push it. `.asd/conclusions` is
+    /// still exported on commit, for review in git, but not imported.
+    Hub { remote: String, url: String },
+    /// In git: `.asd/conclusions` is exported on commit and imported on
+    /// merge and checkout.
+    Git,
+}
+
+impl SyncMode {
+    /// The mode of the store at `db_path`: [`SyncMode::Hub`] once it has a
+    /// remote (the one [`choose_remote`] picks, or the first).
+    pub fn of(db_path: &Path) -> SyncMode {
+        let Ok(remotes) = remotes_at(db_path) else {
+            return SyncMode::Git;
+        };
+        let chosen = match choose_remote(&remotes, None) {
+            Ok(Some(r)) => Some(r),
+            _ => remotes.into_iter().next(),
+        };
+        match chosen {
+            Some((remote, config)) => SyncMode::Hub {
+                remote,
+                url: config.url,
+            },
+            None => SyncMode::Git,
+        }
+    }
+
+    /// Whether the hooks import `.asd/conclusions`.
+    pub fn imports_sidecar(&self) -> bool {
+        matches!(self, SyncMode::Git)
+    }
+
+    /// One line for `asd init` and `asd status`.
+    pub fn describe(&self) -> String {
+        match self {
+            SyncMode::Hub { remote, url } => format!(
+                "syncs through hub `{remote}` ({url}): the hooks pull and push it; \
+                 .asd/conclusions is still exported on commit, for review, but not imported"
+            ),
+            SyncMode::Git => "travels in git: .asd/conclusions is exported on commit and \
+                 imported on merge and checkout (to sync through a hub instead: \
+                 `asd remote add hub <url>`)"
+                .to_string(),
+        }
+    }
+}
 
 /// How many commits [`status`] walks on each side before it stops counting.
 const STATUS_WALK_LIMIT: usize = 100_000;

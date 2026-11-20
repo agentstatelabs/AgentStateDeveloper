@@ -68,6 +68,7 @@ pub fn run(cfg: &Config, args: StatusArgs) -> Result<()> {
                 "state": "empty",
                 "note": "run 'asd index <dir>' to build",
                 "sidecar": sidecar_state_key(&sidecar_state),
+                "judgment_sync": judgment_sync(cfg, project_root),
                 "hub": hub,
             });
             println!("{}", agentstatedeveloper_core::drop_empty_top_level(out));
@@ -75,6 +76,7 @@ pub fn run(cfg: &Config, args: StatusArgs) -> Result<()> {
             println!("ASD index status");
             println!("  db:       {}", cfg.db_path.display());
             println!("  state:    empty — run 'asd index <dir>' to build");
+            print_sync(cfg, project_root);
             print_hub(hub.as_ref());
         }
         return Ok(());
@@ -192,6 +194,7 @@ pub fn run(cfg: &Config, args: StatusArgs) -> Result<()> {
             "ledger": ledger,
             "ledger_warning": ledger_warning,
             "hooks_warning": agentstatedeveloper_core::outdated_hooks(project_root),
+            "judgment_sync": judgment_sync(cfg, project_root),
             "hub": hub,
             "dirty_files": dirty_files,
             "concept_gaps": concept_gaps,
@@ -272,6 +275,7 @@ pub fn run(cfg: &Config, args: StatusArgs) -> Result<()> {
     if let Some(w) = agentstatedeveloper_core::outdated_hooks(project_root) {
         println!("  warning:  {w}");
     }
+    print_sync(cfg, project_root);
     print_hub(hub.as_ref());
 
     if args.show_dirty {
@@ -295,6 +299,45 @@ pub fn run(cfg: &Config, args: StatusArgs) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Hub (Plan W t-006)
 // ---------------------------------------------------------------------------
+
+/// How the store's judgment travels between machines (Plan W t-007), and a
+/// warning when, with a hub, installed hooks still import the sidecar.
+fn judgment_sync(cfg: &Config, project_root: &std::path::Path) -> serde_json::Value {
+    use agentstatedeveloper_core::hub_sync::SyncMode;
+    let mode = SyncMode::of(&cfg.db_path);
+    let mut out = serde_json::to_value(&mode).unwrap_or_default();
+    out["describe"] = json!(mode.describe());
+    if let Some(w) = stale_import_hooks(&mode, project_root) {
+        out["warning"] = json!(w);
+    }
+    out
+}
+
+fn stale_import_hooks(
+    mode: &agentstatedeveloper_core::hub_sync::SyncMode,
+    project_root: &std::path::Path,
+) -> Option<String> {
+    if mode.imports_sidecar() {
+        return None;
+    }
+    let stale = crate::commands::init::hooks_importing_despite_hub(project_root);
+    (!stale.is_empty()).then(|| {
+        format!(
+            "this project's {} hook{} still import .asd/conclusions though judgment syncs \
+             through a hub: run `asd init` to install the current hooks",
+            stale.join(" and "),
+            if stale.len() == 1 { "" } else { "s" },
+        )
+    })
+}
+
+fn print_sync(cfg: &Config, project_root: &std::path::Path) {
+    let mode = agentstatedeveloper_core::hub_sync::SyncMode::of(&cfg.db_path);
+    println!("  sync:     judgment {}", mode.describe());
+    if let Some(w) = stale_import_hooks(&mode, project_root) {
+        println!("  warning:  {w}");
+    }
+}
 
 fn print_hub(hub: Option<&serde_json::Value>) {
     let Some(h) = hub else { return };

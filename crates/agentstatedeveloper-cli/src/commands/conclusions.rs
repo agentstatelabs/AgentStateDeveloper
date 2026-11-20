@@ -13,6 +13,7 @@ use serde_json::json;
 use agentstatedeveloper_core::{
     AsgIndexStore, ConclusionClass, Engine, IndexStore, LedgerKind,
     conclusions_export::{self},
+    hub_sync,
 };
 
 use crate::config::Config;
@@ -139,6 +140,23 @@ fn merge(args: MergeArgs) -> Result<()> {
 }
 
 fn import(cfg: &Config, args: ImportArgs) -> Result<()> {
+    // Plan W t-007: with a hub, the hooks stop importing the sidecar — the
+    // hub is where judgment comes from. Run by hand, import still imports.
+    if std::env::var_os(hub_sync::HOOK_ENV).is_some()
+        && let hub_sync::SyncMode::Hub { remote, url } = hub_sync::SyncMode::of(&cfg.db_path)
+    {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "skipped": "hub",
+                "remote": remote,
+                "url": url,
+                "note": "this store's judgment syncs through its hub, so the hooks don't import \
+                         .asd/conclusions; `asd conclusions import` run by hand still does",
+            }))?
+        );
+        return Ok(());
+    }
     let engine = Engine::open_sqlite(&cfg.db_path)?;
     let in_dir = args.in_dir.unwrap_or_else(|| {
         cfg.db_path
