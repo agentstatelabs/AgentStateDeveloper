@@ -21,6 +21,7 @@ agentstatedeveloper-core = { workspace = true }
 agentstatedeveloper-adapters = { workspace = true }
 agentstategraph = { workspace = true }
 agentstategraph-core = { workspace = true }
+agentstategraph-sync-http = { workspace = true }
 
 clap = { workspace = true }
 anyhow = { workspace = true }
@@ -40,7 +41,17 @@ tempfile = "3"
 # Filesystem watcher for `asd watch` (suite-onboarding t-009).
 notify = "6"
 
+# A hub token lives in the OS keychain (Plan W t-006): the macOS Keychain and
+# the Windows Credential Manager through keyring; libsecret's `secret-tool`
+# on Linux, so building needs no D-Bus headers.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+
 [dev-dependencies]
 agentstatedeveloper-core = { workspace = true }
+# A hub to push to and pull from in tests/hub_remote.rs.
+agentstategraph-sync-http = { workspace = true, features = ["server"] }
+agentstategraph-storage = { workspace = true }
+axum = "0.8"
 serde_json = { workspace = true }
 uuid = { workspace = true }

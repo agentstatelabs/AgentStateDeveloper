@@ -23,6 +23,7 @@ pub mod error;
 pub mod feedback;
 pub mod gc;
 pub mod help;
+pub mod hub_sync;
 pub mod index;
 pub mod index_pipeline;
 pub mod judged;

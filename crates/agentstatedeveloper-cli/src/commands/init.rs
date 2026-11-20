@@ -56,13 +56,16 @@ git add .asd/conclusions/ 2>/dev/null || true
     HookDef {
         filename: "post-merge",
         trigger: "git merge / git pull",
-        command: "asd conclusions import && asd index .",
-        purpose: "import committed .asd/conclusions/ into local ledger and rebuild index",
+        command: "asd pull --quiet && asd conclusions import && asd index .",
+        purpose: "pull judgment from the hub (if any); import committed .asd/conclusions/ into local ledger and rebuild index",
         script: "#!/usr/bin/env sh
 # ASD post-merge hook — installed by `asd init`
-# Plan B: pull any new conclusion entries from the merged branch into
-# the local ASG database, then rebuild the derived semantic index.
+# Pull this repository's judgment from its hub, when it has one
+# (`asd remote add`; without one, `--quiet` does nothing). Plan B: pull any
+# new conclusion entries from the merged branch into the local ASG
+# database, then rebuild the derived semantic index.
 set -e
+asd pull --quiet --timeout 30 2>/dev/null || true
 asd conclusions import 2>/dev/null || true
 asd index .
 ",
@@ -70,15 +73,18 @@ asd index .
     HookDef {
         filename: "post-checkout",
         trigger: "git checkout / git switch",
-        command: "asd conclusions import && asd index .",
-        purpose: "sync local ledger to the checked-out branch's conclusions",
+        command: "asd pull --quiet && asd conclusions import && asd index .",
+        purpose: "pull judgment from the hub (if any); sync local ledger to the checked-out branch's conclusions",
         script: "#!/usr/bin/env sh
 # ASD post-checkout hook — installed by `asd init`
-# Plan B: align the local ledger with the checked-out branch's committed
-# conclusions, then rebuild the derived semantic index.
+# Pull this repository's judgment from its hub, when it has one
+# (`asd remote add`; without one, `--quiet` does nothing). Plan B: align
+# the local ledger with the checked-out branch's committed conclusions,
+# then rebuild the derived semantic index.
 # $3 is 1 for branch checkout, 0 for file checkout — only run on branch.
 [ \"$3\" = \"1\" ] || exit 0
 set -e
+asd pull --quiet --timeout 30 2>/dev/null || true
 asd conclusions import 2>/dev/null || true
 asd index .
 ",
@@ -86,18 +92,22 @@ asd index .
     HookDef {
         filename: "post-commit",
         trigger: "git commit",
-        command: "asd annotate-commit --write HEAD && asd index .",
-        purpose: "attach semantic residue from commit message to touched symbols; rebuild index",
+        command: "asd annotate-commit --write HEAD && asd index . && (asd pull --quiet && asd push --quiet) &",
+        purpose: "attach semantic residue from commit message to touched symbols; rebuild index; send judgment to the hub (if any) in the background",
         script: "#!/usr/bin/env sh
 # ASD post-commit hook — installed by `asd init`
 # Attaches semantic residue from the commit message to touched symbols
 # (decisions, invariants, hazards, proofs, validation outcomes), then
 # rebuilds the FTS index so queries immediately reflect the new state.
+# Then, in the background and best effort, sends this repository's judgment
+# to its hub, pulling first, when it has one (`asd remote add`; without
+# one, `--quiet` does nothing).
 SHA=$(git rev-parse HEAD 2>/dev/null)
 if [ -n \"$SHA\" ]; then
     asd annotate-commit --write \"$SHA\" 2>/dev/null || true
 fi
 asd index . 2>/dev/null || true
+( asd pull --quiet --timeout 60 && asd push --quiet --timeout 60 ) </dev/null >/dev/null 2>&1 &
 ",
     },
 ];
@@ -376,6 +386,31 @@ fn install_hooks(root: &Path) -> Result<()> {
     println!("  To review hooks later:     asd hooks");
 
     Ok(())
+}
+
+/// Rewrite the hooks `asd init` installed in `root` with this build's, when
+/// they're installed and active and any differs, so a change in what the
+/// hooks do (a hub remote added, Plan W t-006) reaches a repository without
+/// another `asd init`. Returns whether any hook was rewritten.
+pub fn refresh_hooks(root: &Path) -> Result<bool> {
+    let hooks_dir = root.join(".asd/hooks");
+    if !hooks_dir.is_dir() || !hooks_path_is_set(root) {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for hook in HOOKS {
+        let path = hooks_dir.join(hook.filename);
+        if fs::read_to_string(&path).is_ok_and(|s| s == hook.script) {
+            continue;
+        }
+        fs::write(&path, hook.script)
+            .with_context(|| format!("failed to write hook {}", path.display()))?;
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("failed to chmod {}", path.display()))?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Register the `asdconclusions` git merge driver in the repo's local git
