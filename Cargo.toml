@@ -37,6 +37,8 @@ agentstategraph = "1.5.4"
 agentstategraph-core = "1.5.4"
 agentstategraph-storage = "1.5.4"
 agentstategraph-policy = "1.5.4"
+# The HTTP client for a hub's sync service (Plan W t-006).
+agentstategraph-sync-http = { version = "1.5.4", default-features = false, features = ["client"] }
 
 # Common
 rusqlite = { version = "0.33", features = ["bundled"] }

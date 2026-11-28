@@ -1528,26 +1528,44 @@ warning per detected dynamic-dispatch site (Plan L t-005).
 
 ---
 
-## Storage layout — what lives where (1.0.35)
+## Storage layout — what lives where (updated for Plan W)
 
-ASD uses one in-SQLite namespace and two on-disk locations. They serve
-different purposes; the table below is the canonical reference. (Plan
-K t-009 audit clarification — earlier docs conflated the SQLite path
-prefix `/asd/v1/` with the on-disk directory `.asd/v1/`, which is a
-different thing.)
+ASD keeps its state in one ASG store (`.asd-state.db`) and two on-disk
+locations. They serve different purposes; the table below is the canonical
+reference. (Plan K t-009 audit clarification — earlier docs conflated the
+SQLite path prefix `/asd/v1/` with the on-disk directory `.asd/v1/`, which is
+a different thing.)
+
+Inside the store, a repo's state lives in its namespace (`<repo>-<8 hex>`,
+from the store id, Plan W t-001), on three refs (Plan W t-002, t-009):
+
+| Ref | What (under `/asd/v1/`) | Syncs to a hub? |
+|-----|-------------------------|-----------------|
+| **`main`**, the local ref | The index (`index/`: by-qname, callers/callees, call sites, endpoints, dataflow), code, inferred effects (`effects/`), `scratch/`, raw traces, `meta/` | **No**: marked local-only (`/_meta/local_only`), so ASG sync refuses it. Regenerable, or (scratch, raw traces) kept local on purpose |
+| **`judgment`** | `ledger/` and `ledger-idx/`, `feedback/`, `rebinds/`, `effects-declared/`, `evidence/`, `edge-evidence/`, `judged-symbols/`, `store/` | **Yes**: `asd push` / `asd pull` (Plan W t-006). What no re-index can reproduce |
+| **`contracts`** | `contracts`: the repo's published endpoint manifest | **Pushed only**, latest-only (Plan W t-009), so a hub can match contracts across repos |
+
+The store's other namespaces: the directory namespace older `asd` binaries
+use (its `main` is kept in step with `judgment`), the legacy `default`, and
+short-lived `asd-tmp-*` scratch namespaces. A store's remotes are on ASG's
+`_control-remotes` ref, which never syncs; their tokens are never in the
+store.
 
 | Where | What | Tracked? | Purpose | Notes |
 |-------|------|----------|---------|-------|
-| **SQLite tree `/asd/v1/...`** (in `.asd-state.db`) | Index, call graph, ledger, effects, traces, FTS5, search docs, symbol meta | n/a (local DB, gitignored) | Authoritative runtime state | `ASD_PATH_PREFIX = "/asd/v1"`. The `v1` here is the SQLite tree namespace, NOT an on-disk version. |
-| **`.asd/conclusions/*.jsonl`** | Compact subset by ConclusionClass (decisions, classifications, mappings, hazards, recipes, followups, thinking) | **Yes** (committed) | What a fresh clone inherits as judgment | Plan B compact format. Round-tripped via `asd conclusions export/import`. Pre-commit hook writes this; post-merge/post-checkout hooks import it. |
+| **SQLite tree `/asd/v1/...`** (in `.asd-state.db`) | The three refs above, plus the FTS5 search index and SQLite caches of the ledger, effects, feedback and symbols | n/a (local DB, gitignored) | Authoritative runtime state | `ASD_PATH_PREFIX = "/asd/v1"`. The `v1` here is the SQLite tree namespace, NOT an on-disk version. The caches are keyed `<namespace>:<ref>` and follow the tree (Plan W t-005). |
+| **`.asd/conclusions/*.jsonl`** | Compact subset by ConclusionClass (decisions, classifications, mappings, hazards, recipes, followups, thinking) | **Yes** (committed) | What a fresh clone inherits as judgment, and what review sees | Plan B compact format. Round-tripped via `asd conclusions export/import`. The pre-commit hook writes it. The post-merge/post-checkout hooks import it, except in a repo with a hub remote, where the hub is the source and the sidecar is export-only (Plan W t-007). |
 | **`.asd/v1/`** (on-disk directory) | Verbose mirror written by `sync_to_dir` | No (gitignored since Plan B) | Vestigial local-debug artifact | Still written by `asd sync`, still readable by `asd hydrate`. Not on the commit path. Kept because the codepath is harmless and some local workflows still use it. Can be removed entirely if it ever becomes confusing — Plan K t-009 chose to keep it. |
 | **`.asd/cache/`** | Misc derived state (e.g., `active-task.json`) | No (gitignored) | Per-session ephemeral | Don't commit. |
-| **`.asd/scratch/`** | Working notes scoped to a symbol, with promote-to-ledger path | No (gitignored) | Per-developer scratch | Plan A scratch shipped local-only on purpose. |
+
+Scratch is not an on-disk directory: scratch entries are in the store, at
+`/asd/v1/scratch/<id>` on the local ref, so they never sync. Promoting one
+puts it in the ledger, which does.
 
 **Rule of thumb when adding a new artifact:**
-- Is it derivable from source by `asd index`? → SQLite tree, gitignored
-- Is it the kind of judgment an agent / human had to commit mental effort to? → `.asd/conclusions/`
-- Is it per-session / per-developer? → `.asd/cache/` or `.asd/scratch/`
+- Is it derivable from source by `asd index`? → the local ref, gitignored
+- Is it the kind of judgment an agent / human had to commit mental effort to? → the `judgment` ref (and `.asd/conclusions/` if it's a conclusion class)
+- Is it per-session / per-developer? → `.asd/cache/`, or scratch on the local ref
 
 When in doubt, default to **regenerable + gitignored**. The principle is:
 sidecar = judgment; everything mechanical is regenerable; conflicts
@@ -2404,8 +2422,11 @@ judgment from each repo's own sidecar, never merge into one graph** — but:
 - **contract identity widens** beyond HTTP/pub-sub to gRPC, GraphQL, event
   schemas, and shared library types — each a new join key, each defensible
   moat surface;
-- the hub **holds many repos' endpoint indexes** with incremental refresh
-  and freshness signals;
+- the hub **holds each repo's published contract manifest**, never its
+  index: every `asd push` publishes the repo's endpoints on its `contracts`
+  ref beside its judgment (Plan W t-009), so the hub matches contracts
+  across every repo that syncs to it, each manifest saying which branch,
+  commit and index it came from;
 - a **change-governance gate** turns cross-repo impact from advisory into
   enforceable (a contract change with N downstream consumers can require
   approval), with an audit trail.
@@ -2414,9 +2435,9 @@ judgment from each repo's own sidecar, never merge into one graph** — but:
 
 | Task | Description | Tier | Wave |
 |------|-------------|------|------|
-| t-001 | **Org repo registry**: a shared, server-hosted registry (Postgres-backed on the CTXone hub) that the hub and `asd repo *` read, so a team shares one federation set instead of each dev's `repos.toml`. Sync/enroll flow; keep the local file as the OSS fallback | Team | 1 |
-| t-002 | **Freshness / staleness**: per-repo index age + contract snapshot; `asd repo edges/impact` flag repos whose contracts are stale; a freshness report + SLA so a federated answer states its own confidence ("2 of 7 repos stale") | Team | 1 |
-| t-003 | **Hub-scale pooling**: the hub holds N repos' endpoint indexes with LRU/incremental refresh instead of reopening every db per `code_impact` call; bounded memory, warm cache | Team | 1 |
+| t-001 | **Org repo registry**: a shared, server-hosted registry (Postgres-backed on the CTXone hub) that the hub and `asd repo *` read, so a team shares one federation set instead of each dev's `repos.toml`. Sync/enroll flow; keep the local file as the OSS fallback. Start from what the hub already has: a tenant's ASD store holds one namespace per repo that syncs to it, each with its published manifest (Plan W t-009) | Team | 1 |
+| t-002 | **Freshness / staleness**: per-repo index age + contract snapshot; `asd repo edges/impact` flag repos whose contracts are stale; a freshness report + SLA so a federated answer states its own confidence ("2 of 7 repos stale"). Each published manifest carries `indexed_at`, `git_branch` and `git_commit` | Team | 1 |
+| t-003 | **Hub-scale pooling**: the hub reads each repo's published manifest from its ASD store (`contracts::published`, read-only) instead of reopening every repo's db per `code_impact` call; a manifest is small (ASD's own: 32 endpoints, ~13 KB), so bounded memory and a warm cache are cheap | Team | 1 |
 | t-004 | **Cross-language client widening**: axios/fetch/ky and more frameworks (Vue/Svelte/Angular, Go/Java/C# HTTP clients) so more real cross-language edges match — turns legitimate frontend/service calls that currently read as "drift" into matched edges | Team | 1 |
 | t-005 | **gRPC transport**: `.proto` service/method → contract key; generated client stubs → outbound, server impls → inbound | Team/Ent | 2 |
 | t-006 | **GraphQL transport**: schema operations (query/mutation/subscription) as contracts; client operations as consumers | Team/Ent | 2 |
@@ -2425,6 +2446,23 @@ judgment from each repo's own sidecar, never merge into one graph** — but:
 | t-009 | **Change-governance gate**: a contract change with ≥N cross-repo consumers requires approval before merge (ties to the ratify/policy layer); the gate reads federated impact | Ent | 3 |
 | t-010 | **Audit / SIEM export**: cross-repo impact + governance decisions emitted to the hash-chained audit stream and exportable (SIEM) — the compliance trail | Ent | 3 |
 | t-011 | **Org dashboards**: federated edge/impact overview, drift report, contract-coverage and adoption metrics across the portfolio (Lens/hub UI) | Ent | 3 |
+
+### Manifests on the hub (Plan W t-009)
+
+A hub never holds a repo's index, only its judgment, so cross-repo matching
+there reads **published contract manifests**:
+
+- Each repo publishes its endpoints (`ContractManifest`: repo id, endpoints,
+  branch, commit, index time) on a `contracts` ref in its namespace, beside
+  `judgment`. `asd push`, and so the post-commit hook, publishes it when it
+  changed.
+- It's **latest-only**: publishing builds on the hub's copy and replaces
+  it, so the last machine to publish wins and nothing is merged. It's
+  regenerable, which is also why it isn't on the judgment ref.
+- A reader holding the hub's ASD store (read-only, Plan W t-008) lists every
+  repo's manifest with `contracts::published` and joins them with
+  `federated_edges`, the matcher Plan Q built. Judgment for the matched
+  symbols is on the same repos' `judgment` refs in the same store.
 
 ### Wave ordering
 
@@ -2453,8 +2491,6 @@ consumer's sidecar, and no merged database.
 
 - **Re-deriving the federation model.** Plan R only extends Plan Q's proven
   spine (join-on-demand, contract-hash, sidecar judgment, no merged graph).
-- **A hosted multi-tenant SaaS.** Org registry can be self-hosted on the
-  team's own CTXone hub; managed hosting is a separate commercial concern.
 - **Dynamic/runtime contract discovery.** Still static contract identity;
   runtime tracing remains out of scope.
 
@@ -2823,7 +2859,7 @@ two stores.
 | t-006 | **`asd remote add \| push \| pull \| status`** on ASG Plan G. The hub URL is per store; the device token lives in the OS keychain, never in the repo. Hooks: post-commit pushes the judgment ref in the background, best-effort; post-merge and post-checkout pull. Pull is fetch plus ASG merge of `judgment`; a conflicting entry resolves by the existing newer-revision rule. `asd status` shows ahead/behind for the hub. | 2 |
 | t-007 | **Sidecar with a hub.** When a remote is configured, hooks keep exporting `.asd/conclusions` but stop importing it. Without a remote, nothing changes. `asd init` and `asd status` say which mode a repo is in. | 2 |
 | t-008 | **Read-only open.** An open mode that doesn't run `init`, hydrate or rebuild caches, for any reader serving a synced store: a hub, CTXone, or `asd-serve` on someone else's store. | 3 |
-| t-009 | **Published contract manifest for Plan R.** A small, latest-only ref (or snapshot) holding the repo's endpoints and service manifest (~60 KB on ASD's own store). The hub reads it for cross-repo impact without the full index. Update Plan R to read manifests from the hub, and drop its "hosted SaaS out of scope" line, since a hosted hub is now planned. | 3 |
+| t-009 | **Published contract manifest for Plan R.** A small, latest-only ref holding the repo's endpoints (`contracts`, beside `judgment`; ~13 KB on ASD's own store), published by `asd push`. The hub reads it for cross-repo impact without the full index; Plan R reads manifests from the hub ("Manifests on the hub"). | 3 |
 | t-010 | **Docs.** Correct the storage layout table (scratch lives in the ASG tree, not `.asd/scratch/`; add feedback and the two refs). Update `docs/FEDERATION.md` and `docs/repo-registry.md` (XDG support is claimed but not implemented; unknown fields; `store_id`). Add a "connect a hub" guide. | 3 |
 
 ### Decisions made building wave 1 (2026-11-07)
@@ -2850,6 +2886,48 @@ two stores.
   upgraded. Its namespace (the directory's) keeps a copy of the judgment
   that every open and every engine shutdown reconciles three-way with
   `judgment`; see `layout.rs`.
+
+### Decisions made building wave 2 (2026-11-20)
+
+- **A tenant's ASD judgment has a store of its own on the Hub** (t-012,
+  decided 2026-11-20; CTXone `HUB_SYNC.md` decision 12). It's served at
+  `<hub>/asd/sync/v1/<store>` (`me`, or the tenant's name), beside the
+  tenant's memory and never in it: CTXone walks every namespace of its own
+  store (workspace lists, search, migrations, its own sync). On Postgres it
+  is AgentStateGraph tenant `<tenant>.asd`; on a single-account SQLite Hub a
+  file beside the Hub's (`ctxone.db` → `ctxone.asd.db`). Each repo is a
+  namespace there, holding `judgment` and `contracts`.
+- **Remotes are AgentStateGraph's named remotes, in the store**, so each
+  store has its own, and a new worktree's store needs its own `asd remote
+  add`. The token is never in the store: the OS keychain (`keyring` on macOS
+  and Windows; libsecret's `secret-tool` on Linux, so builds need no D-Bus
+  headers), filed under the remote's URL, or an environment variable the
+  remote names.
+- **A pull folds conflicts with the fold everything else uses.**
+  AgentStateGraph's merge reports a path both sides changed and has no
+  resolver hook. So on conflict, `asd pull` folds the hub's judgment into
+  this store's (`judgment_merge::fold`, three-way against the merge base,
+  or two-way when the histories are unrelated), writes the result onto
+  `judgment` and onto a scratch branch at the hub's head, then merges the
+  scratch branch: nothing conflicts any more, and the merge descends from
+  the hub's head, so the next push is a fast-forward.
+- **The hooks mark themselves with `ASD_HOOK`, not a flag.** `.asd/hooks`
+  is committed, so a teammate on an older `asd` runs the new scripts; a new
+  flag on `conclusions import` would make their binary reject the hook line
+  and stop importing altogether. The variable is ignored by older binaries.
+- **`asd remote`, `push` and `pull` never use the registry's active repo.**
+  Run by hand, they use the store here or in a parent directory; from a
+  hook (`--quiet`), only the one here. Connecting or syncing some other
+  project's store by accident is worse than an error.
+- **The contract manifest is a ref of its own, latest-only** (t-009). It's
+  regenerable and depends on the branch checked out, so on `judgment` two
+  machines would conflict on every pull over something either can rebuild.
+  Publishing builds on the hub's copy and replaces it.
+- **Measured:** the first open of a copy of ASD's own store by this build
+  moved it to its id's namespace, split it and folded 269 entries from the
+  legacy `default` namespace; its first push to a Hub on the same machine
+  sent 4 commits and 4,332 objects in 1.3 s, and published 32 endpoints
+  (about 13 KB).
 
 ### Acceptance
 

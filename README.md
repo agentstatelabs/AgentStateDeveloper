@@ -284,21 +284,36 @@ ASD git hooks installed (.asd/hooks/):
                 purpose:  write committed conclusions (decisions/hazards/recipes/…) to .asd/conclusions/*.jsonl
 
   post-merge    trigger:  git merge / git pull
-                command:  asd conclusions import && asd index .
-                purpose:  import committed .asd/conclusions/ into local ledger and rebuild index
+                command:  asd pull --quiet && asd conclusions import (git mode only) && asd index .
+                purpose:  pull judgment from the hub, if any; else import committed .asd/conclusions/ into the local ledger; rebuild index
 
   post-checkout trigger:  git checkout / git switch
-                command:  asd conclusions import && asd index .
-                purpose:  sync local db to the checked-out branch's sidecar state
+                command:  asd pull --quiet && asd conclusions import (git mode only) && asd index .
+                purpose:  pull judgment from the hub, if any; else sync the local ledger to the checked-out branch's conclusions
+
+  post-commit   trigger:  git commit
+                command:  asd annotate-commit --write HEAD && asd index . && (asd pull --quiet && asd push --quiet) &
+                purpose:  attach semantic residue from commit message to touched symbols; rebuild index; send judgment to the hub (if any) in the background
 
   core.hooksPath → .asd/hooks  (hooks are now active)
+  ...
 
-  To skip hook installation: asd init --no-hooks
-  To review hooks later:     asd hooks
+  judgment travels in git: .asd/conclusions is exported on commit and imported on merge and checkout (to sync through a hub instead: `asd remote add hub <url>`)
 ```
 
 After `asd init`, the pre-commit hook runs `asd conclusions export`
 automatically on every commit — no manual steps.
+
+**Sync through a Hub.** Connected to a CTXone Hub, every machine pushes the
+repository's whole judgment (ledger, feedback, rebinds, declared effects,
+evidence) to it and pulls everyone else's; the index stays on each machine,
+and `.asd/conclusions` becomes export-only. See
+[docs/CONNECT_A_HUB.md](docs/CONNECT_A_HUB.md):
+
+```bash
+printf '%s' "$HUB_TOKEN" | asd remote add hub https://hub.example.com --token-stdin
+asd pull && asd push
+```
 
 **Onboarding after clone:**
 

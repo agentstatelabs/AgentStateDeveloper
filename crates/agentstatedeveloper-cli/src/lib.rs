@@ -16,6 +16,7 @@ use agentstatedeveloper_core::{AuditSink, RatifyOps};
 
 pub mod commands;
 pub mod config;
+pub mod keychain;
 // Vendored agent-skillgen; the CLI uses only part of its surface.
 #[allow(dead_code, unused_imports)]
 pub(crate) mod skillgen;
@@ -373,6 +374,18 @@ pub enum Command {
     /// Subcommands: add, list, use, rm, show.
     #[command(subcommand)]
     Repo(commands::repo::RepoCmd),
+
+    /// The hub this repository's judgment syncs with: add, remove, list.
+    #[command(subcommand)]
+    Remote(commands::remote::RemoteCmd),
+
+    /// Send this repository's judgment (ledger, feedback, rebinds, declared
+    /// effects) to its hub. The index stays here.
+    Push(commands::hub::PushArgs),
+
+    /// Bring the hub's judgment for this repository into the store; records
+    /// both sides changed take the newer revision.
+    Pull(commands::hub::PullArgs),
 }
 
 /// Resolve [`Config`] from the parsed CLI flags.
@@ -383,10 +396,14 @@ pub fn config_from_cli(cli: &Cli) -> Config {
     // scoping). hydrate was missing from this list: run in a directory holding
     // only a sidecar, it fell through to the registry's active repo and loaded
     // one project's symbols and ledger into another project's store.
+    // `push --quiet` and `pull --quiet` are what the git hooks run: in a
+    // checkout with no store of its own (a fresh worktree) they must not
+    // reach the registry's active repo either.
     let local_only = matches!(
         cli.cmd,
         Command::Init(_) | Command::Onboard(_) | Command::Index(_) | Command::Hydrate(_)
-    );
+    ) || matches!(&cli.cmd, Command::Push(a) if a.quiet)
+        || matches!(&cli.cmd, Command::Pull(a) if a.quiet);
     // `hydrate --dir <d>` fills the store beside the sidecar it reads, and
     // `index <dir>` uses the store of the directory it indexes — not one in
     // whatever directory `asd` ran from. An explicit --db or ASD_DB still wins.
@@ -397,6 +414,13 @@ pub fn config_from_cli(cli: &Cli) -> Config {
         Command::Index(args) if std::env::var_os("ASD_DB").is_none() => std::env::current_dir()
             .ok()
             .map(|cwd| index_store(&args.path, &cwd)),
+        // A hub remote, and what's pushed to and pulled from it, belong to
+        // the repository this is run in: its store, here or in a parent
+        // directory (Plan W t-006). Never the registry's active repo, which
+        // would connect, push or pull some other project's store.
+        Command::Remote(_) if std::env::var_os("ASD_DB").is_none() => Some(store_here()),
+        Command::Push(a) if !a.quiet && std::env::var_os("ASD_DB").is_none() => Some(store_here()),
+        Command::Pull(a) if !a.quiet && std::env::var_os("ASD_DB").is_none() => Some(store_here()),
         _ => None,
     });
     Config::resolve_with_brief(
@@ -406,6 +430,18 @@ pub fn config_from_cli(cli: &Cli) -> Config {
         cli.brief,
         local_only,
     )
+}
+
+/// The store of the repository the current directory is in: `./.asd-state.db`,
+/// else the nearest one in a parent directory, else `./.asd-state.db` (which
+/// the commands that need one then say isn't there). Unlike the read
+/// commands' default, never the registry's active repo.
+fn store_here() -> PathBuf {
+    let here = PathBuf::from("./.asd-state.db");
+    if here.exists() {
+        return here;
+    }
+    agentstatedeveloper_core::registry::find_db_upwards().unwrap_or(here)
 }
 
 /// The store `asd index <path>` uses when neither `--db` nor `ASD_DB` names
@@ -500,6 +536,9 @@ pub fn run_with_config(cfg: &Config, cmd: Command) -> Result<()> {
         Command::Trust(args) => trust::run(cfg, args),
         Command::Workflow(args) => workflow::run(cfg, args),
         Command::Repo(cmd) => repo::run(cfg, cmd),
+        Command::Remote(cmd) => remote::run(cfg, cmd),
+        Command::Push(args) => hub::run_push(cfg, args),
+        Command::Pull(args) => hub::run_pull(cfg, args),
     }
 }
 
