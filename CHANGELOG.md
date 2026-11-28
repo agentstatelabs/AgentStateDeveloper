@@ -17,6 +17,10 @@ Versions use semantic versioning.
 
 ## [Unreleased]
 
+## [v1.5.0] — 2026-11-27
+
+Upgrading moves each store once, on its first open: its namespace comes from the repository's id, and its judgment moves to a ref of its own (Plan W wave 1). asd 1.4.x keeps working on a moved store. Syncing judgment through a Hub (wave 2) needs a CTXone Hub of v1.4.0 or later, run with `--serve-sync`: see [docs/CONNECT_A_HUB.md](docs/CONNECT_A_HUB.md).
+
 ### Changed
 - **Built on AgentStateGraph 1.5.4** (was 1.2.8), from crates.io. ASD's code needed no changes for it beyond `asd gc` below. The first time a store is opened it gets AgentStateGraph's schema stamp, a table recording the schema version; nothing else in it changes, and earlier `asd` releases still read and write it. Checked on copies of two real stores (173 MB and 3.0 GB): asd 1.4.7 and this build reported the same symbols, ledger entries, conclusions, thinking entries, top search result and repair findings, before and after, and each read the other's writes.
 - **`asd gc --sweep` spares objects written in the last 10 minutes.** That's AgentStateGraph's GC grace period (since 1.3.0): a write another ASD process has in flight, its objects stored but not yet committed, keeps them. So a sweep straight after writes deletes less than the preview counts. The preview and sweep lines now say so, and the JSON reports `gc_grace_secs`.
