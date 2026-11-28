@@ -25,12 +25,12 @@ name, is the same repository there.
 
 ## Before you start
 
-- **A CTXone Hub that serves sync** (`ctxone-hub --http --serve-sync`), behind
+- **A CTXone Hub, v1.4.0 or later, that serves sync** (`ctxone-hub --http --serve-sync`), behind
   a token and HTTPS. It keeps ASD judgment in a store of its own beside your
   memory, served at `/asd/sync/v1/<store>`. See CTXone's
   `docs/CONNECT_A_HUB.md` and `docs/DEPLOYMENT.md`.
 - **Your token for it**, the same one `ctx` uses.
-- **This release of `asd` on each machine**, and a store in the repository
+- **asd 1.5.0 or later on each machine**, and a store in the repository
   (`asd init`, or `asd index .`).
 
 ## Connect
