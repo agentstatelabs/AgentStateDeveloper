@@ -17,6 +17,14 @@ Versions use semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+- **asd's MCP server moves to rmcp 3 and oxtel 0.4** (rmcp 1.7 → 3.12, oxtel 0.2 → 0.4.2). Its tools, their results and its spans are otherwise unchanged, and it still connects in Claude Code. The libraries change four things a client can see:
+  - **Arguments that don't fit a tool's schema,** such as a missing required field, get an `isError` result with the same text, `failed to deserialize parameters: …`, rather than JSON-RPC error `-32602`. This is what MCP 2025-11-25 asks for, so the model reads the message and can retry. An unknown tool is still `-32602`. The request's span records `error.type=tool_error`.
+  - **Each tool's `inputSchema` loses its top-level `title`,** the Rust type name such as `SearchParams`. rmcp 3 strips it.
+  - **`serverInfo.version` is rmcp's own version,** now 3.12.1 (was 1.7.0).
+  - **An MCP request's span starts a trace of its own** when the client sends no trace context. Before, every request of a session joined one long trace under rmcp's session span.
+- **The one oxtel 0.3 crate left is oxtel-sql 0.3.1,** which AgentStateGraph 1.5.4 brings. It uses only the `tracing` and `metrics` facades, so no oxtel crate is built twice. The AgentStateGraph pin stays at 1.5.4.
+
 ## [v1.5.0] — 2026-11-27
 
 Upgrading moves each store once, on its first open: its namespace comes from the repository's id, and its judgment moves to a ref of its own (Plan W wave 1). asd 1.4.x keeps working on a moved store. Syncing judgment through a Hub (wave 2) needs a CTXone Hub of v1.4.0 or later, run with `--serve-sync`: see [docs/CONNECT_A_HUB.md](docs/CONNECT_A_HUB.md).
