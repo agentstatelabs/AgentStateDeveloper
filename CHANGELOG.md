@@ -15,7 +15,9 @@ Versions use semantic versioning.
 
 ---
 
-## [Unreleased]
+## [v1.5.1] — 2026-12-09
+
+asd's MCP server moves to rmcp 3 and oxtel 0.4. A call whose arguments don't fit a tool's schema now answers an error the model can read and retry. Nothing else about asd changes: a store needs no upgrade, and the AgentStateGraph pin stays at 1.5.4, so it still syncs with asd 1.5.0.
 
 ### Changed
 - **asd's MCP server moves to rmcp 3 and oxtel 0.4** (rmcp 1.7 → 3.12, oxtel 0.2 → 0.4.2). Its tools, their results and its spans are otherwise unchanged, and it still connects in Claude Code. The libraries change four things a client can see:
